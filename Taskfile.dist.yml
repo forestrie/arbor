@@ -169,9 +169,10 @@ tasks:
 
   bootstrap:release:
     desc: >-
-      like bootstrap, but additionally pins go-merklelog to
-      GO_MERKLELOG_PIN everywhere it was bootstrapped (FOR-568 O1) —
-      the path any workflow that builds a deployable image must use
+      like bootstrap, then re-checks-out go-merklelog at
+      GO_MERKLELOG_PIN everywhere it was bootstrapped (FOR-568 O1); now
+      redundant with bootstrap's own pin, kept as the path workflows
+      that build a deployable image use
     cmds:
       - task: bootstrap
       - |
@@ -183,8 +184,8 @@ tasks:
         # go-merklelog pin; ENV_SCOPE makes git-bootstrap.v2.sh source it
         # instead of .env.bootstrap. This checkout pass runs after the
         # ordinary bootstrap above (which already cloned every repo, incl.
-        # go-merklelog, and left it floating on main per .env.bootstrap), so
-        # it only needs to move go-merklelog's existing clone to the pin.
+        # go-merklelog, and pinned it per .env.bootstrap), so it is now
+        # redundant and re-checks-out go-merklelog at the same pin.
         sh -c "$GIT_BOOTSTRAP_SH" - checkout .
         (cd services/ranger && sh -c "$GIT_BOOTSTRAP_SH" - checkout .)
         (cd services/sealer && sh -c "$GIT_BOOTSTRAP_SH" - checkout .)

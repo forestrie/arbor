@@ -46,9 +46,9 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       # go-univocity is public (plan-2609-02 P1); no App token is needed to build.
-      # This job builds and pushes deployable images, so bootstrap must pin
-      # go-merklelog (bootstrap:release), not float on main like plain
-      # bootstrap (FOR-568 O1).
+      # This job builds and pushes deployable images, so it runs
+      # bootstrap:release (FOR-568 O1). Plain bootstrap now pins
+      # go-merklelog too, so the release pass is redundant.
       - name: Git Bootstrap
         run: |
           task bootstrap:release
