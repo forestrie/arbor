@@ -8,14 +8,16 @@ vars:
     sh: echo "${CLUSTER_NAME:-forest-dev-1}"
   CLUSTER_ZONE:
     sh: echo "${CLUSTER_ZONE:-europe-west2-a}"
-  # go-merklelog commit that `task bootstrap:release` pins the sealer/verifier
-  # dep to for anything that gets built for deployment (FOR-568 O1). `task
-  # bootstrap` (dev/local) leaves it floating on `main`, per each
-  # .env.bootstrap. Bump a deployed arbor's go-merklelog by changing this one
-  # line; go-merklelog now tags each module, so this is a tag ref rather than
-  # a bare commit SHA.
+  # The -00 versions of the MMR libraries. Every bootstrap pass (`task
+  # bootstrap` and `task bootstrap:release`) checks go-merklelog and
+  # go-univocity out at these refs, via each .env.bootstrap, so arbor stays on
+  # the -00 libraries until the -01 ranger and sealer lane moves them.
+  # go-merklelog tags each module, so its pin is a tag ref; go-univocity has
+  # no tags, so its pin is a commit SHA.
   GO_MERKLELOG_PIN:
     sh: echo "${GO_MERKLELOG_PIN:-massifs/v0.8.0}"
+  GO_UNIVOCITY_PIN:
+    sh: echo "${GO_UNIVOCITY_PIN:-1d369d8361719b9b4903e75bae21eeb19b49ede8}"
 
 includes:
   minio:
@@ -68,9 +70,11 @@ tasks:
       - task: cluster-auth
 
   bootstrap:
-    desc: bootstrap the development environment
+    desc: bootstrap the development environment, pinned to the -00 libraries
     cmds:
       - |
+        export GO_MERKLELOG_PIN={{.GO_MERKLELOG_PIN}}
+        export GO_UNIVOCITY_PIN={{.GO_UNIVOCITY_PIN}}
         export GIT_BOOTSTRAP_SH=$(curl -fsSL https://raw.githubusercontent.com/robinbryce/git-bootstrap/refs/heads/main/git-bootstrap.v2.sh)
 
         # Ranger bootstrap (shared clones under services/_deps)

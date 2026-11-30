@@ -43,19 +43,26 @@ For a brand-new machine, clone each repo listed above into `services/_deps/`
 and copy the `go.work` files from an existing checkout.
 
 `task bootstrap` clones the same repos itself (see each `.env.bootstrap`'s
-`GIT_CLONES`/`GIT_CHECKOUTS`). Every dep floats on a default branch there,
-including go-merklelog (`^main`) — fine for local/dev, but it means an
-arbor image tag alone would not identify its sealer/verifier code. So **anything that gets deployed** — the
-one workflow that builds and pushes images,
-`.github/workflows/build-deploy.yml` — runs `task bootstrap:release`
-instead. `task bootstrap:release` runs plain `bootstrap` and then re-checks-out
-go-merklelog at the commit in `GO_MERKLELOG_PIN`
-(`Taskfile.dist.yml`'s `vars:`), via a `.env.bootstrap.release` overlay
-in each of the same four directories, selected with
-`ENV_SCOPE=.bootstrap.release`. **To bump the deployed go-merklelog,
-change `GO_MERKLELOG_PIN` in `Taskfile.dist.yml` — one line.** Local/dev
-work (plain `task bootstrap`, `go-test.yml`) keeps floating on `main` and
-is untouched.
+`GIT_CLONES`/`GIT_CHECKOUTS`). The other deps float on a default branch
+there, but go-merklelog and go-univocity are pinned in every bootstrap pass:
+
+| Dep | Pin (`Taskfile.dist.yml` `vars:`) | Value |
+|-----|-----------------------------------|-------|
+| go-merklelog | `GO_MERKLELOG_PIN` | `massifs/v0.8.0`, a module tag |
+| go-univocity | `GO_UNIVOCITY_PIN` | commit `1d369d8361719b9b4903e75bae21eeb19b49ede8`; it has no tags |
+
+Both are the `-00` versions arbor builds with today (the `-00` MMR profile
+the libraries implement before the `-01` update). The pins hold
+arbor on them while the `-01` library lanes land, so a library merge cannot
+change arbor's build until the `-01` ranger and sealer lane moves the pins.
+**To bump either, change that one line.** `task bootstrap` exports both pins
+and each `.env.bootstrap` reads them, in the repo root and in `ranger`,
+`sealer` and `publisher`. `task bootstrap:release`, which
+`.github/workflows/build-deploy.yml` runs for deployable images, runs plain
+`bootstrap` and then re-checks-out go-merklelog from a
+`.env.bootstrap.release` overlay in each of the same four directories,
+selected with `ENV_SCOPE=.bootstrap.release`; it is now redundant with the
+plain pin.
 
 The pin uses `^<ref>`, never `@<ref>`: `git-bootstrap.v2.sh` strips up to
 the *first* `@` in an entry before it goes looking for the ref marker
@@ -64,7 +71,6 @@ address), so on our `https://` URLs an `@<ref>` suffix is silently
 ignored (NOOP) and nothing is checked out — don't reintroduce it. `^<ref>`
 doesn't hit this and works for a branch, tag or bare commit SHA alike,
 since it ends up as a plain `git checkout <ref>`.
-
 go-merklelog now tags each module on release (e.g. `massifs/v0.7.0`,
 `mmr/v0.5.0`), so `GO_MERKLELOG_PIN` should track the relevant module tag
 rather than a bare commit SHA going forward.
