@@ -81,8 +81,9 @@ func TestCommitLogGroupFailsWhenAnotherWriterExtendsAcrossRollover(t *testing.T)
 	if err != nil {
 		t.Fatalf("ObjectPath: %v", err)
 	}
-	leafB := sha256.Sum256([]byte("writer B leaf"))
 	client.triggerKey = massif0Key
+	var keyB uint64
+	contentB := sha256.Sum256([]byte("writer B content"))
 	client.interleave = func() {
 		storeB := openLogStore(t, mem, logID, c.massifHeight)
 		mcB, err := massifs.GetAppendContext(ctx, storeB, 1, c.massifHeight)
@@ -93,16 +94,16 @@ func TestCommitLogGroupFailsWhenAnotherWriterExtendsAcrossRollover(t *testing.T)
 			t.Fatalf("B is not creating massif 1 (creating=%v, massif %d)",
 				mcB.Creating, mcB.Start.MassifIndex)
 		}
-		if _, err := mcB.AddIndexedEntry(leafB[:]); err != nil {
-			t.Fatalf("B AddIndexedEntry: %v", err)
-		}
 		// A real second ranger mints above massif 0's last idtimestamp, but
 		// when its clock lags this one's its key can still sort below the
 		// idtimestamp the batch minted before the rollover. The trie orders
 		// keys within one massif only, so reusing massif 0's last key pins
 		// that case without depending on clocks.
 		key := mcB.Start.LastID
-		contentB := sha256.Sum256([]byte("writer B content"))
+		keyB = key
+		if _, err := mcB.AddIndexedEntry(tsLeafData(key), contentB[:]); err != nil {
+			t.Fatalf("B AddIndexedEntry: %v", err)
+		}
 		if err := mcB.IndexLeaf(key, contentB[:]); err != nil {
 			t.Fatalf("B IndexLeaf: %v", err)
 		}
@@ -131,8 +132,8 @@ func TestCommitLogGroupFailsWhenAnotherWriterExtendsAcrossRollover(t *testing.T)
 	if err != nil {
 		t.Fatalf("read massif 1: %v", err)
 	}
-	if got, err := mc1.Get(mc1.Start.FirstIndex); err != nil || !bytes.Equal(got, leafB[:]) {
-		t.Fatalf("massif 1 first leaf = %x (err %v), want the other writer's %x", got, err, leafB)
+	if got, err := mc1.Get(mc1.Start.FirstIndex); err != nil || !bytes.Equal(got, wantLeaf(mc1.Start.FirstIndex, keyB, contentB)) {
+		t.Fatalf("massif 1 first leaf = %x (err %v), want the other writer's", got, err)
 	}
 	result, err = c.CommitLogGroup(ctx, logID[:], batch)
 	if err != nil {

@@ -167,15 +167,15 @@ func (c *Committer) CommitLogGroup(
 			return nil, fmt.Errorf("entry %d of log %s: id timestamp: %w", i, logIDHex, err)
 		}
 
-		var idTimestampBytes [8]byte
-		binary.BigEndian.PutUint64(idTimestampBytes[:], idTimestamp)
+		// ts-leaf-data is 0x01 || idtimestamp (ADR-0072 D1). The leaf binds the
+		// index it is stored at, so go-merklelog builds it from the context
+		// that takes it, here and again after a rollover. ContentHash is the
+		// entry-digest canopy computed (FOR-753); it is not hashed again.
+		var tsLeafData [9]byte
+		tsLeafData[0] = 0x01
+		binary.BigEndian.PutUint64(tsLeafData[1:], idTimestamp)
 
-		hasher := sha256.New()
-		hasher.Write(idTimestampBytes[:])
-		hasher.Write(entry.ContentHash)
-		leafHash := hasher.Sum(nil)
-
-		mmrSize, err = mc.AddIndexedEntry(leafHash)
+		mmrSize, err = mc.AddIndexedEntry(tsLeafData[:], entry.ContentHash)
 		if errors.Is(err, massifs.ErrMassifFull) {
 			if err = massifs.CommitContext(ctx, store, &mc); err != nil {
 				return nil, fmt.Errorf("commit on massif full: %w", err)
@@ -195,7 +195,7 @@ func (c *Committer) CommitLogGroup(
 				return nil, fmt.Errorf("start next massif after rollover: %w", err)
 			}
 
-			mmrSize, err = mc.AddIndexedEntry(leafHash)
+			mmrSize, err = mc.AddIndexedEntry(tsLeafData[:], entry.ContentHash)
 			if err == nil {
 				c.logNotice(ctx,
 					"committed (massif full)",
