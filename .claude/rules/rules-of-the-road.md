@@ -25,7 +25,7 @@ and Enforced-by: [platform](https://github.com/forestrie/protocol/blob/main/rule
 - **P16** Conformant COSE/CBOR everywhere, with one named exception
 - **P17** A log's authority is used only once anchored
 
-[arbor docs/rules.md, version 1.0.0](../../docs/rules.md)
+[arbor docs/rules.md, version 1.1.0](../../docs/rules.md)
 
 - **A1** Base every checkpoint on the massif entry boundary
 - **A2** Sign the consistency receipt as the checkpoint

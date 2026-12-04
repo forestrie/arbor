@@ -1,9 +1,9 @@
 ---
 id: rules
 title: Rules of the road for arbor
-version: 1.0.0
+version: 1.1.0
 created: 2026-08-15
-amended: 2026-11-27
+amended: 2026-12-04
 ---
 
 # Rules of the road for arbor
@@ -26,12 +26,16 @@ these boundaries; drift to an intermediate overwritten size breaks both.
 
 ### A2 — Sign the consistency receipt as the checkpoint
 The sealer signs the draft-bryce COSE Sign1 consistency receipt directly (v3,
-publishable as calldata); no bespoke format plus a sibling document.
+publishable as calldata); no bespoke format plus a sibling document. It signs
+peak receipts only over the accumulator that receipt signs, each carrying its
+peak's empty-path proof ([draft -01 section 6](https://datatracker.ietf.org/doc/html/draft-ietf-scitt-receipts-mmr-profile-01#section-6),
+[protocol ADR-0072](https://github.com/forestrie/protocol/blob/main/adr/adr-0072-mmr-profile-01-adoption.md)
+D9).
 **Why:** one format that the contract verifies, SCRAPI serves, and an offline
 monitor checks; conversion at publish time is fragile.
 ⤷ specialises P4, P16.
 [devdocs ADR-0046](https://github.com/forestrie/devdocs/blob/main/adr/adr-0046-checkpoint-is-consistency-receipt.md).
-**Enforced-by:** test:services/pkgs/publishproof/receipt_test.go, review
+**Enforced-by:** test:services/pkgs/publishproof/receipt_test.go, test:services/sealer/src/peakreceipts_test.go, review
 
 ### A3 — Never cache a completed checkpoint
 Checkpoints are overwritten on re-seal; the sealer and publisher MUST NOT
