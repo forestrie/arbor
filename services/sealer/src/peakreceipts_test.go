@@ -225,6 +225,9 @@ func TestSignCheckpointPeakReceiptsFollowSignedAccumulator(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Len(t, checkpoint.PeakReceipts, len(wantPeaks), name)
+		require.NoError(t,
+			verifier.Verify(massifs.SigStructure(checkpoint.ProtectedHeader, massifs.DetachedPayload(accumulator)), checkpoint.Signature),
+			"%s, checkpoint signature", name)
 		for i, raw := range checkpoint.PeakReceipts {
 			r, err := massifs.DecodeInclusionReceipt(raw)
 			require.NoError(t, err)
