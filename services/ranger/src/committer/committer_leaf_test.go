@@ -48,16 +48,22 @@ func TestCommittedLeavesBindTheirPosition(t *testing.T) {
 		batches []struct{ n, bad int }
 		// leaves in the log afterwards, unreferenced duplicates included.
 		wantLeaves uint64
+		// wantEntries[i] is the index, in testEntries, of the ingress entry
+		// whose content hash leaf i must carry as its entry-digest. A failed
+		// batch leaves the entries it appended before failing behind.
+		wantEntries []int
 	}{
 		{
-			name:       "batch across two rollovers",
-			batches:    []struct{ n, bad int }{{n: 10, bad: -1}},
-			wantLeaves: 10,
+			name:        "batch across two rollovers",
+			batches:     []struct{ n, bad int }{{n: 10, bad: -1}},
+			wantLeaves:  10,
+			wantEntries: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
 		},
 		{
-			name:       "failed batch after a rollover, then redelivered",
-			batches:    []struct{ n, bad int }{{n: 10, bad: 7}, {n: 10, bad: -1}},
-			wantLeaves: 4 + 10,
+			name:        "failed batch after a rollover, then redelivered",
+			batches:     []struct{ n, bad int }{{n: 10, bad: 7}, {n: 10, bad: -1}},
+			wantLeaves:  4 + 10,
+			wantEntries: []int{0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
 		},
 	}
 	for _, tt := range tests {
@@ -99,9 +105,17 @@ func TestCommittedLeavesBindTheirPosition(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read leaf at %d: %v", mmrIndex, err)
 					}
+					if leaves >= uint64(len(tt.wantEntries)) {
+						t.Fatalf("leaf %d has no expected entry", leaves)
+					}
+					// The entry-digest is the ingress content hash as given,
+					// not read back from what the committer wrote.
+					entry := testEntries(tt.wantEntries[leaves] + 1)[tt.wantEntries[leaves]]
+					var digest [32]byte
+					copy(digest[:], entry.ContentHash)
 					want := wantLeaf(mmrIndex,
 						urkle.LeafKey(leafTable, uint32(ordinal)),
-						urkle.LeafValue(leafTable, uint32(ordinal)))
+						digest)
 					if !bytes.Equal(got, want) {
 						t.Errorf("leaf at mmrIndex %d = %x, want %x (bound to pos %d)",
 							mmrIndex, got, want, mmrIndex+1)
