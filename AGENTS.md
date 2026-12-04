@@ -52,9 +52,13 @@ there, but go-merklelog and go-univocity are pinned in every bootstrap pass:
 | go-univocity | `GO_UNIVOCITY_PIN` | `v0.1.0`, a tag |
 
 Both are the `-01` versions of the MMR profile libraries (draft
-`draft-ietf-scitt-receipts-mmr-profile-01`). A library merge cannot change
-arbor's build until its pin moves, so each library release is adopted
-deliberately.
+`draft-ietf-scitt-receipts-mmr-profile-01`). A merge to either library
+cannot change arbor's build until its pin moves, so each release is adopted
+deliberately. go-merklelog-provider-testing, which ranger's tests build
+against, is pinned to a commit in `services/ranger/.env.bootstrap`, not by
+a `vars:` line: it follows go-merklelog and has no release tag yet. The
+other deps float on a default branch, so a merge to one of them can change
+arbor's build.
 
 **To bump either, change that one line.** `task bootstrap` exports both pins
 and each `.env.bootstrap` reads them, in the repo root and in `ranger`,
