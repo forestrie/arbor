@@ -79,6 +79,11 @@ jobs:
               if [ -f ../go.work ]; then export GOWORK="$(pwd)/../go.work"; else unset GOWORK; fi
               echo "::group::go vet $d"
               go vet ./...
+              case "$d" in
+                services/ranger/src|services/sealer/src)
+                  go vet -tags integration ./...
+                  ;;
+              esac
               echo "::endgroup::"
             )
           done

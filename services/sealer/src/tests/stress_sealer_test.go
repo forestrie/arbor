@@ -246,7 +246,7 @@ func appendLeaves(
 		require.NoError(t, err)
 
 		leaf := sha256.Sum256([]byte(fmt.Sprintf("%x/%d", []byte(logID), idTimestamp)))
-		_, err = mc.AddHashedLeaf(sha256.New(), idTimestamp, nil, []byte(logID), appID, leaf[:])
+		_, err = mc.AddEntry(massifs.NewTsLeafData(idTimestamp), idTimestamp, nil, []byte(logID), appID, leaf[:])
 		require.NoError(t, err)
 
 		err = massifs.CommitContext(ctx, store, &mc)
