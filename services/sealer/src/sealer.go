@@ -20,6 +20,7 @@ import (
 	"github.com/forestrie/go-merklelog/mmr"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
+	"github.com/veraison/go-cose"
 )
 
 const (
@@ -221,12 +222,7 @@ func CheckpointLog(
 		// lease carries the univocity on-chain delegation proof it rides the
 		// unprotected header so the publisher can wire it into the
 		// publishCheckpoint calldata.
-		proof := plan.proof
-		peakReceipts, err := composePeakReceipts(coseSigner, kid, &mc, curSize, newPeaks)
-		if err != nil {
-			return fmt.Errorf("compose peak receipts (massif=%d): %w", mi, err)
-		}
-		signOpts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts(peakReceipts)}
+		var signOpts []massifs.CheckpointSignOption
 		extras := map[int64]cbor.RawMessage{}
 		if len(lease.CertBytes) > 0 {
 			rawCert, err := cbor.Marshal(lease.CertBytes)
@@ -245,7 +241,7 @@ func CheckpointLog(
 		if len(extras) > 0 {
 			signOpts = append(signOpts, massifs.WithUnprotectedExtras(extras))
 		}
-		receiptBytes, err := massifs.SignCheckpointReceipt(coseSigner, proof, newPeaks, signOpts...)
+		receiptBytes, err := signCheckpoint(coseSigner, kid, &mc, plan, signOpts...)
 		if err != nil {
 			return fmt.Errorf("sign checkpoint receipt (massif=%d): %w", mi, err)
 		}
@@ -264,6 +260,22 @@ func CheckpointLog(
 	}
 
 	return nil
+}
+
+// signCheckpoint signs the checkpoint for plan and composes its peak
+// receipts, both over the one accumulator plan.newPeaks of the MMR of size
+// plan.curSize: the accumulator the consistency receipt signs (draft -01
+// section 6, ADR-0072 D9). mc is the massif the plan was made from.
+func signCheckpoint(
+	signer cose.Signer, kid []byte, mc *massifs.MassifContext, plan sealPlan,
+	opts ...massifs.CheckpointSignOption,
+) ([]byte, error) {
+	peakReceipts, err := composePeakReceipts(signer, kid, mc, plan.curSize, plan.newPeaks)
+	if err != nil {
+		return nil, fmt.Errorf("compose peak receipts: %w", err)
+	}
+	opts = append([]massifs.CheckpointSignOption{massifs.WithPeakReceipts(peakReceipts)}, opts...)
+	return massifs.SignCheckpointReceipt(signer, plan.proof, plan.newPeaks, opts...)
 }
 
 // observeCheckpointLag records sealer_checkpoint_lag_seconds for a just-written

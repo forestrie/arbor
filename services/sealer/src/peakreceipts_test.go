@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"strconv"
@@ -193,4 +194,76 @@ func TestComposePeakReceiptsMatchVectors(t *testing.T) {
 		require.NoError(t, verifier.Verify(sigStructure, gotReceipt.Signature), "peak %d", i)
 		require.NoError(t, verifier.Verify(sigStructure, wantReceipt.Signature), "vector peak %d", i)
 	}
+}
+
+// TestSignCheckpointPeakReceiptsFollowSignedAccumulator: the checkpoint the
+// sealer signs carries one peak receipt per peak of the accumulator its
+// consistency receipt signs (-01 section 6, ADR-0072 D9). The log is sealed
+// massif by massif as CheckpointLog does, so the later massifs seal with an
+// ancestor peak stack, and the logs end on a lone-leaf peak or, after a
+// re-seal, on a full massif. The expected accumulator comes from the massif
+// the checkpoint was sealed from, not from the plan.
+func TestSignCheckpointPeakReceiptsFollowSignedAccumulator(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	signer, err := cose.NewSigner(cose.AlgorithmES256, key)
+	require.NoError(t, err)
+	verifier, err := cose.NewVerifier(cose.AlgorithmES256, key.Public())
+	require.NoError(t, err)
+	kid := []byte("log-key-1")
+
+	check := func(t *testing.T, mc massifs.MassifContext, plan sealPlan, name string) {
+		t.Helper()
+		encoded, err := signCheckpoint(signer, kid, &mc, plan)
+		require.NoError(t, err)
+		checkpoint, err := massifs.DecodeCheckpointReceipt(encoded)
+		require.NoError(t, err)
+
+		treeSize2 := checkpoint.Proofs[len(checkpoint.Proofs)-1].TreeSize2
+		wantPeaks := mmr.Peaks(treeSize2 - 1)
+		accumulator, err := mmr.PeakHashes(&mc, treeSize2-1)
+		require.NoError(t, err)
+
+		require.Len(t, checkpoint.PeakReceipts, len(wantPeaks), name)
+		for i, raw := range checkpoint.PeakReceipts {
+			r, err := massifs.DecodeInclusionReceipt(raw)
+			require.NoError(t, err)
+			require.Len(t, r.Proofs, 1)
+			require.Equal(t, wantPeaks[i], r.Proofs[0].Index, "%s, peak %d", name, i)
+			require.NoError(t,
+				verifier.Verify(massifs.SigStructure(r.ProtectedHeader, accumulator[i]), r.Signature),
+				"%s, peak %d", name, i)
+		}
+	}
+
+	for _, leaves := range []int{1, 3, 4} {
+		store := newMemSealStore()
+		appendLeaves(t, store, leaves)
+		head, err := store.HeadIndex(t.Context(), storage.ObjectMassifData)
+		require.NoError(t, err)
+
+		var carried *massifCarry
+		for mi := uint32(0); mi <= head; mi++ {
+			mc := mustContext(t, store, mi)
+			plan, err := sealPlanForMassif(&mc, mi, 0, false, carried)
+			require.NoError(t, err, "%d leaves, massif %d", leaves, mi)
+			require.False(t, plan.skip)
+			carried = &massifCarry{size: plan.curSize, peaks: plan.newPeaks}
+			check(t, mc, plan, fmt.Sprintf("%d leaves, massif %d", leaves, mi))
+		}
+	}
+
+	// A re-seal of the head massif after it grows: the base stays the
+	// massif's entry boundary, and the peak receipts follow the new size.
+	store := newMemSealStore()
+	appendLeaves(t, store, 3)
+	mc := mustContext(t, store, 1)
+	first, err := sealPlanForMassif(&mc, 1, 0, false, nil)
+	require.NoError(t, err)
+	appendLeaves(t, store, 1)
+	mc = mustContext(t, store, 1)
+	reseal, err := sealPlanForMassif(&mc, 1, first.curSize, true, nil)
+	require.NoError(t, err)
+	require.Greater(t, reseal.curSize, first.curSize)
+	check(t, mc, reseal, "re-seal")
 }
