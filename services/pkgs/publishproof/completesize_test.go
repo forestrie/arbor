@@ -46,5 +46,7 @@ func TestProofBuildersRefuseIncompleteSizes(t *testing.T) {
 			{TreeSize1: 4, TreeSize2: 7},
 		})
 		require.NoError(t, err)
+		err = CheckProofChainContiguous([]ConsistencyProof{{TreeSize1: 6, TreeSize2: 7}})
+		require.ErrorIs(t, err, mmr.ErrIncompleteTreeSize)
 	})
 }
