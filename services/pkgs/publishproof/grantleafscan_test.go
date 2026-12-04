@@ -59,14 +59,14 @@ func (l *growingOwnerLog) append(entries ...fixtureEntry) {
 	mc, err := massifs.GetAppendContext(ctx, w, 0, l.height)
 	require.NoError(l.t, err)
 	for _, e := range entries {
-		leaf := leafCommitment(e)
-		_, err = mc.AddIndexedEntry(leaf[:])
+		leaf := leafCommitment(uint64(len(l.oracle.nodes)), e)
+		_, err = mc.AddIndexedEntry(massifs.NewTsLeafData(e.idts), e.contentHash[:])
 		if err == massifs.ErrMassifFull {
 			require.NoError(l.t, massifs.CommitContext(ctx, w, &mc))
 			w = l.store()
 			mc, err = massifs.GetAppendContext(ctx, w, 0, l.height)
 			require.NoError(l.t, err)
-			_, err = mc.AddIndexedEntry(leaf[:])
+			_, err = mc.AddIndexedEntry(massifs.NewTsLeafData(e.idts), e.contentHash[:])
 		}
 		require.NoError(l.t, err)
 		require.NoError(l.t, mc.IndexLeaf(e.idts, e.contentHash[:]))
@@ -186,7 +186,7 @@ func TestScanGrantLeafFindsGrantWithoutStoredIDTimestamp(t *testing.T) {
 			require.Equal(t, mmr.MMRIndex(2), gl.MMRIndex)
 			require.Equal(t, uint64(2), gl.LeafIndex)
 			require.Equal(t, idtsBe(250), gl.IDTimestampBe)
-			require.Equal(t, leafCommitment(fixtureEntry{idts: 250, contentHash: hash}), gl.Leaf)
+			require.Equal(t, leafCommitment(gl.MMRIndex, fixtureEntry{idts: 250, contentHash: hash}), gl.Leaf)
 			require.Equal(t, uint64(3), next, "next resumes after the match")
 		})
 	}

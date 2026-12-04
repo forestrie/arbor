@@ -182,7 +182,7 @@ func protectedHeaderWithSize(t *testing.T, size2 uint64) []byte {
 	require.NoError(t, err)
 	raw, err := em.Marshal(map[int64]any{
 		1:                                int64(-7),
-		395:                              massifs.CheckpointVDSConsistency,
+		395:                              massifs.VDSMMRProfile,
 		massifs.CheckpointLabelTreeSize2: size2,
 	})
 	require.NoError(t, err)
@@ -268,13 +268,11 @@ func TestCheckpointReceiptDecodesToPublishableCalldata(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	sealer := newFixtureSealer(t)
 	objects := newMemObjectClient()
 	authority := newFixtureLog(t, objects, rootLogID, sealer)
-	require.Equal(t, uint64(1), authority.addLeaves(leafG0))
+	require.Equal(t, uint64(1), authority.addGrant(g0, idt0))
 	authority.commitAndSeal()
 
 	proof, sealed, err := BuildCheckpointProof(ctx, authority.reader(), 0, 0)

@@ -193,14 +193,38 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// addEntry appends and indexes one entry as the ranger committer does.
+// addEntry appends and indexes one entry as the ranger committer does: the
+// leaf commits ts-leaf-data 0x01 || idtimestamp, the content hash as the
+// entry-digest, and the index it lands at (draft -01 section 4.3).
 func (l *avLog) addEntry(idts uint64, content [32]byte) {
-	var be [8]byte
-	binary.BigEndian.PutUint64(be[:], idts)
-	leaf := sha256.Sum256(append(be[:], content[:]...))
-	_, err := l.mc.AddIndexedEntry(leaf[:])
+	_, err := l.mc.AddIndexedEntry(massifs.NewTsLeafData(idts), content[:])
 	must(l.t, err)
 	must(l.t, l.mc.IndexLeaf(idts, content[:]))
+}
+
+// peakReceipts composes the peak receipts a sealed checkpoint carries, as the
+// sealer does (ADR-0072 D9, V37): SignPeakReceipts over the accumulator, then
+// each peak's empty-path proof, with a lone leaf peak's ts-leaf-data from the
+// head massif's leaf table.
+func (l *avLog) peakReceipts(size uint64, accumulator [][]byte) [][]byte {
+	l.t.Helper()
+	receipts, err := massifs.SignPeakReceipts(l.sealer.signer, []byte("univocity-anvil-test-key"), accumulator)
+	must(l.t, err)
+	positions := mmr.Peaks(size - 1)
+	for i, encoded := range receipts {
+		r, err := massifs.DecodeInclusionReceipt(encoded)
+		must(l.t, err)
+		proof := massifs.MMRiverInclusionProof{Index: positions[i], InclusionPath: [][]byte{}}
+		if mmr.IndexHeight(positions[i]) == 0 {
+			idtimestamp, err := l.mc.LeafIDTimestamp(positions[i])
+			must(l.t, err)
+			proof.TsLeafData = massifs.NewTsLeafData(idtimestamp)
+		}
+		r.Proofs = []massifs.MMRiverInclusionProof{proof}
+		receipts[i], err = massifs.EncodeInclusionReceipt(r)
+		must(l.t, err)
+	}
+	return receipts
 }
 
 func (l *avLog) commitAndSeal() {
@@ -211,7 +235,7 @@ func (l *avLog) commitAndSeal() {
 	must(l.t, err)
 	proof, err := massifs.BuildConsistencyProof(&l.mc, l.sealedSize, size)
 	must(l.t, err)
-	opts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts([]byte("univocity-anvil-test-key"))}
+	opts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts(l.peakReceipts(size, peaks))}
 	if l.proof != nil {
 		raw, err := cbor.Marshal(l.proof)
 		must(l.t, err)

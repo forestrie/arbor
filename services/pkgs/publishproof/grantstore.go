@@ -200,9 +200,10 @@ func paddedWire32(m map[int]any, label int) ([32]byte, bool) {
 	return out, true
 }
 
-// ContentHash returns the grant's sequencing content hash (the grant
-// InnerHash): the value ranger commits under the grant's idtimestamp, so the
-// mmr leaf is sha256(idtimestampBe || ContentHash).
+// ContentHash returns the grant's sequencing content hash, its entry-digest
+// (the grant InnerHash, ADR-0072 D3): the value ranger commits under the
+// grant's idtimestamp, so the mmr leaf at node index i is
+// mmr.LeafValue(i, 0x01 || idtimestampBe, ContentHash).
 func (g StoredGrant) ContentHash() ([32]byte, error) {
 	if g.Grant.Grant == nil || g.Grant.Grant.Sign() < 0 || g.Grant.Grant.BitLen() > 64 {
 		return [32]byte{}, errors.New("grant flags must be a non-negative value fitting 8 bytes")

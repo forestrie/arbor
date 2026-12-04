@@ -25,10 +25,10 @@ func TestPublishGrantLeafCommitmentMatchesLibLogState(t *testing.T) {
 		GrantData:  mustHex(t, "abcd"),
 	}
 
-	leaf, err := g.LeafCommitment(idTimestamp)
+	leaf, err := g.LeafCommitment(0, idTimestamp)
 	require.NoError(t, err)
 	require.Equal(t,
-		"0bc4a0d26f57d59ca4dc604865be4c49a6221f1cbe65840e95e9905d02b30ea0",
+		"41da44be6933d3b56eb424d1700fb202781522e65f0171656b1e2c1fbf72d6ac",
 		hex.EncodeToString(leaf[:]))
 }
 
@@ -47,10 +47,10 @@ func TestPublishGrantLeafCommitmentIgnoresRequest(t *testing.T) {
 		GrantData:  mustHex(t, "abcd"),
 	}
 
-	leaf, err := g.LeafCommitment(idTimestamp)
+	leaf, err := g.LeafCommitment(0, idTimestamp)
 	require.NoError(t, err)
 	require.Equal(t,
-		"0bc4a0d26f57d59ca4dc604865be4c49a6221f1cbe65840e95e9905d02b30ea0",
+		"41da44be6933d3b56eb424d1700fb202781522e65f0171656b1e2c1fbf72d6ac",
 		hex.EncodeToString(leaf[:]))
 }
 

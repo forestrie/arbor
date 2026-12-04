@@ -152,7 +152,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	}
 
 	// Owner not anchored: assembling against a zero owner state must refuse.
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	_, _, err = AssemblePublish(ctx, grants, leaves, rootUUID, targetUUID,
 		target.reader(), 0, authority.reader(), zeroState, zeroState)
@@ -177,7 +177,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	require.ErrorIs(t, err, ErrAlreadyAnchored)
 
 	// Delegated extend.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	calldata, sealed, err = AssemblePublish(ctx, grants, leaves, rootUUID, targetUUID,
 		target.reader(), 0, authority.reader(), targetState, rootState)

@@ -35,6 +35,7 @@ import (
 	mlcose "github.com/forestrie/go-merklelog/massifs/cose"
 	massifstorage "github.com/forestrie/go-merklelog/massifs/storage"
 	"github.com/forestrie/go-merklelog/mmr"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -112,6 +113,9 @@ type fixtureLog struct {
 	// this log; each seal chains its consistency proof from here (one seal ->
 	// one proof).
 	sealedSize uint64
+	// nextIDTS is the last idtimestamp the fixture issued; addDigests rises
+	// from it.
+	nextIDTS uint64
 	// onchainProof, when set, is embedded in each checkpoint's unprotected
 	// header exactly as the production sealer embeds the lease's on-chain
 	// delegation material (plan-0003).
@@ -145,27 +149,53 @@ func newFixtureLog(t *testing.T, client *memObjectClient, logID []byte, sealer *
 	return &fixtureLog{t: t, client: client, logID: logID, store: store, mc: mc, signer: sealer}
 }
 
-// addLeaves appends pre-hashed leaf values and returns the resulting mmr size.
-func (f *fixtureLog) addLeaves(leaves ...[32]byte) uint64 {
+// addDigests appends entries with the given entry-digests, under idtimestamps
+// that rise with each call, and returns the resulting mmr size. Each leaf is
+// built by go-merklelog from the idtimestamp and digest at the index it lands
+// at (draft -01 section 4.3), and the leaf table keeps the idtimestamp.
+func (f *fixtureLog) addDigests(digests ...[32]byte) uint64 {
 	var size uint64
 	var err error
-	for _, leaf := range leaves {
-		size, err = f.mc.AddIndexedEntry(leaf[:])
+	for _, digest := range digests {
+		f.nextIDTS++
+		size, err = f.mc.AddEntry(
+			massifs.NewTsLeafData(f.nextIDTS), f.nextIDTS, nil, nil, nil, digest[:])
 		require.NoError(f.t, err)
 	}
 	return size
 }
 
+// addGrant appends the grant as the authority log holds it: an entry whose
+// entry-digest is the grant's inner hash (ADR-0072 D3), sequenced under idts.
+// It returns the resulting mmr size, and requires the stored leaf to be the
+// grant's LeafCommitment at the node index it landed at, as univocity
+// recomputes it.
+func (f *fixtureLog) addGrant(g PublishGrant, idts [8]byte) uint64 {
+	var flags [8]byte
+	g.Grant.FillBytes(flags[:])
+	inner := grant.InnerHash(g.LogId[:], flags[:], g.MaxHeight, g.MinGrowth, g.OwnerLogId[:], g.GrantData)
+	index := f.mc.RangeCount()
+	id := binary.BigEndian.Uint64(idts[:])
+	size, err := f.mc.AddEntry(massifs.NewTsLeafData(id), id, nil, nil, nil, inner[:])
+	require.NoError(f.t, err)
+	want, err := g.LeafCommitment(index, idts)
+	require.NoError(f.t, err)
+	got, err := f.mc.Get(index)
+	require.NoError(f.t, err)
+	require.Equal(f.t, want[:], got, "stored grant leaf is its commitment at node %d", index)
+	f.nextIDTS = max(f.nextIDTS, id)
+	return size
+}
+
 // addEntry appends and indexes one entry exactly as the ranger committer
-// does: the mmr leaf is sha256(idtimestampBe || contentHash) and the v2 index
+// does: the mmr leaf commits ts-leaf-data 0x01 || idtimestamp, the content
+// hash as the entry-digest and the index it lands at, and the v2 index
 // records the (idtimestamp, contentHash) pair at the leaf ordinal.
 func (f *fixtureLog) addEntry(idts uint64, contentHash [32]byte) uint64 {
-	var be [8]byte
-	binary.BigEndian.PutUint64(be[:], idts)
-	leaf := sha256.Sum256(append(be[:], contentHash[:]...))
-	size, err := f.mc.AddIndexedEntry(leaf[:])
+	size, err := f.mc.AddIndexedEntry(massifs.NewTsLeafData(idts), contentHash[:])
 	require.NoError(f.t, err)
 	require.NoError(f.t, f.mc.IndexLeaf(idts, contentHash[:]))
+	f.nextIDTS = max(f.nextIDTS, idts)
 	return size
 }
 
@@ -183,7 +213,7 @@ func (f *fixtureLog) commitAndSeal() {
 	proof, err := massifs.BuildConsistencyProof(&f.mc, f.sealedSize, size)
 	require.NoError(f.t, err)
 	opts := []massifs.CheckpointSignOption{
-		massifs.WithPeakReceipts([]byte("publishproof-test-key")),
+		massifs.WithPeakReceipts(testPeakReceipts(f.t, f.signer.coseSigner, &f.mc, size, peaks)),
 	}
 	if f.onchainProof != nil {
 		raw, err := cbor.Marshal(f.onchainProof)
@@ -458,8 +488,6 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -471,8 +499,6 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	sealer := newFixtureSealer(t)
 	objects := newMemObjectClient()
@@ -480,7 +506,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	// Authority log: the root grant, sealed, then extended with the target
 	// grant and sealed again.
 	authority := newFixtureLog(t, objects, rootLogID, sealer)
-	require.Equal(t, uint64(1), authority.addLeaves(leafG0))
+	require.Equal(t, uint64(1), authority.addGrant(g0, idt0))
 	authority.commitAndSeal()
 
 	// Bootstrap the root log on-chain (deploy-time setup per plan D3).
@@ -506,7 +532,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.Equal(t, uint64(1), state.Size)
 
 	// Extend the authority log with the target grant leaf.
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	require.Equal(t, uint64(3), authoritySize)
 	authority.commitAndSeal()
 
@@ -544,7 +570,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		leaf := bytes32FromLow(t, fmt.Sprintf("%02x", 0xd0+i))
 		dataLeaves = append(dataLeaves, leaf)
 	}
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	require.Equal(t, uint64(4), firstSize)
 	target.commitAndSeal()
 
@@ -571,7 +597,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.Equal(t, sealed.Accumulator, state.Accumulator)
 
 	// Extend the target log: two more entries, sealed, published.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	require.Greater(t, extendSize, firstSize)
 	target.commitAndSeal()
 
@@ -666,8 +692,6 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -679,8 +703,6 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	sealer := newFixtureSealer(t)
 	objects := newMemObjectClient()
@@ -688,7 +710,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	// Authority log: root grant + target grant, published KS256-direct (the
 	// root signs those receipts; delegation is exercised on the target log).
 	authority := newFixtureLog(t, objects, rootLogID, sealer)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 
 	proof, sealed, err := BuildCheckpointProof(ctx, authority.reader(), 0, 0)
@@ -707,7 +729,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	harness.publishCheckpoint(calldata, "bootstrap root log")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 
 	proof, sealed, err = BuildCheckpointProof(ctx, authority.reader(), 1, 0)
@@ -758,7 +780,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		return state
 	}
 
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	sealedState := publishSealedCheckpoint("delegated first target checkpoint")
 	require.Equal(t, firstSize, sealedState.MMRSize)
@@ -770,7 +792,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 
 	// Extend and publish the next seal: the checkpoint's own proof chains
 	// from the previous sealed size, matching the on-chain state.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState = publishSealedCheckpoint("delegated extend target checkpoint")
 	require.Equal(t, extendSize, sealedState.MMRSize)
@@ -819,8 +841,6 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  rootPub,
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -832,8 +852,6 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  rootPub,
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	objects := newMemObjectClient()
 
@@ -854,11 +872,11 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// Authority log: root-signed seals published directly (no delegation).
 	authority := newFixtureLog(t, objects, rootLogID, root)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "bootstrap root log (ES256 direct)")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "extend authority with target grant")
 
@@ -897,7 +915,7 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		dataLeaves = append(dataLeaves, bytes32FromLow(t, fmt.Sprintf("%02x", 0xf0+i)))
 	}
 
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	sealedState := publishSealed(target, grantInclusion, idt1, gTarget, "delegated first target checkpoint (ES256 root)")
 	require.Equal(t, firstSize, sealedState.MMRSize)
@@ -907,7 +925,7 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	require.Equal(t, firstSize, state.Size)
 	require.Equal(t, sealedState.Accumulator, state.Accumulator)
 
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState = publishSealed(target, grantInclusion, idt1, gTarget, "delegated extend target checkpoint (ES256 root)")
 	require.Equal(t, extendSize, sealedState.MMRSize)
@@ -1030,8 +1048,6 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  authorityPub,
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -1043,8 +1059,6 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  webauthnPub,
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	objects := newMemObjectClient()
 
@@ -1065,11 +1079,11 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// Authority log: operator-root-signed seals published directly.
 	authority := newFixtureLog(t, objects, rootLogID, authorityRoot)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "bootstrap root log (ES256 direct)")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "extend authority with target grant")
 
@@ -1090,7 +1104,7 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// The sealed object must round-trip the assertion material: the lift is
 	// what puts algData on the wire.
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	cp, err := massifs.GetCheckpoint(ctx, target.reader(), 0)
 	require.NoError(t, err)
@@ -1117,7 +1131,7 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	require.Equal(t, sealedState.Accumulator, state.Accumulator)
 
 	// Extend and publish the next seal under the same standing delegation.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState, _ = publishSealed(target, grantInclusion, idt1, gTarget,
 		"webauthn-delegated extend target checkpoint")
