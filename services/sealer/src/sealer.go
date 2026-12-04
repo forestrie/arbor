@@ -214,13 +214,19 @@ func CheckpointLog(
 		// receipt from the massif entry boundary (plan.proof, ADR-0056) to
 		// this seal (curSize); the sealer signs the detached raw-concat
 		// payload with the delegated key. Peak receipts are pre-signed with
-		// the same key so any holder of the checkpoint and replicated log
-		// data can mint inclusion receipts without the signing key. When the
+		// the same key, over the accumulator that receipt signs (draft -01
+		// section 6), and each carries its peak's empty-path proof, so any
+		// holder of the checkpoint and replicated log data can mint
+		// inclusion receipts without the signing key (ADR-0072 D9). When the
 		// lease carries the univocity on-chain delegation proof it rides the
 		// unprotected header so the publisher can wire it into the
 		// publishCheckpoint calldata.
 		proof := plan.proof
-		signOpts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts(kid)}
+		peakReceipts, err := composePeakReceipts(coseSigner, kid, &mc, curSize, newPeaks)
+		if err != nil {
+			return fmt.Errorf("compose peak receipts (massif=%d): %w", mi, err)
+		}
+		signOpts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts(peakReceipts)}
 		extras := map[int64]cbor.RawMessage{}
 		if len(lease.CertBytes) > 0 {
 			rawCert, err := cbor.Marshal(lease.CertBytes)
