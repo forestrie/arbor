@@ -48,13 +48,14 @@ there, but go-merklelog and go-univocity are pinned in every bootstrap pass:
 
 | Dep | Pin (`Taskfile.dist.yml` `vars:`) | Value |
 |-----|-----------------------------------|-------|
-| go-merklelog | `GO_MERKLELOG_PIN` | `massifs/v0.8.0`, a module tag |
-| go-univocity | `GO_UNIVOCITY_PIN` | commit `1d369d8361719b9b4903e75bae21eeb19b49ede8`; it has no tags |
+| go-merklelog | `GO_MERKLELOG_PIN` | `massifs/v0.9.0`, a module tag; one checkout, so it also gives `mmr/v0.6.0` |
+| go-univocity | `GO_UNIVOCITY_PIN` | `v0.1.0`, a tag |
 
-Both are the `-00` versions arbor builds with today (the `-00` MMR profile
-the libraries implement before the `-01` update). The pins hold
-arbor on them while the `-01` library lanes land, so a library merge cannot
-change arbor's build until the `-01` ranger and sealer lane moves the pins.
+Both are the `-01` versions of the MMR profile libraries (draft
+`draft-ietf-scitt-receipts-mmr-profile-01`). A library merge cannot change
+arbor's build until its pin moves, so each library release is adopted
+deliberately.
+
 **To bump either, change that one line.** `task bootstrap` exports both pins
 and each `.env.bootstrap` reads them, in the repo root and in `ranger`,
 `sealer` and `publisher`. `task bootstrap:release`, which

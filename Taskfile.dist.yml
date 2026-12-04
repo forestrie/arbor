@@ -8,16 +8,15 @@ vars:
     sh: echo "${CLUSTER_NAME:-forest-dev-1}"
   CLUSTER_ZONE:
     sh: echo "${CLUSTER_ZONE:-europe-west2-a}"
-  # The -00 versions of the MMR libraries. Every bootstrap pass (`task
+  # The -01 versions of the MMR libraries. Every bootstrap pass (`task
   # bootstrap` and `task bootstrap:release`) checks go-merklelog and
-  # go-univocity out at these refs, via each .env.bootstrap, so arbor stays on
-  # the -00 libraries until the -01 ranger and sealer lane moves them.
-  # go-merklelog tags each module, so its pin is a tag ref; go-univocity has
-  # no tags, so its pin is a commit SHA.
+  # go-univocity out at these refs, via each .env.bootstrap. go-merklelog tags
+  # each module and one checkout holds them all: massifs/v0.9.0 contains
+  # mmr/v0.6.0. go-univocity is tagged as a whole.
   GO_MERKLELOG_PIN:
-    sh: echo "${GO_MERKLELOG_PIN:-massifs/v0.8.0}"
+    sh: echo "${GO_MERKLELOG_PIN:-massifs/v0.9.0}"
   GO_UNIVOCITY_PIN:
-    sh: echo "${GO_UNIVOCITY_PIN:-1d369d8361719b9b4903e75bae21eeb19b49ede8}"
+    sh: echo "${GO_UNIVOCITY_PIN:-v0.1.0}"
 
 includes:
   minio:
@@ -70,7 +69,7 @@ tasks:
       - task: cluster-auth
 
   bootstrap:
-    desc: bootstrap the development environment, pinned to the -00 libraries
+    desc: bootstrap the development environment, pinned to the -01 libraries
     cmds:
       - |
         export GO_MERKLELOG_PIN={{.GO_MERKLELOG_PIN}}
