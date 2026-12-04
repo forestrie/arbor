@@ -6,8 +6,8 @@ require (
 	github.com/ethereum/go-ethereum v1.17.1
 	github.com/forestrie/arbor/services/pkgs/delegationcert v0.0.0-00010101000000-000000000000
 	github.com/forestrie/arbor/services/pkgs/s3storage v0.0.0-00010101000000-000000000000
-	github.com/forestrie/go-merklelog/massifs v0.0.3
-	github.com/forestrie/go-merklelog/mmr v0.0.2
+	github.com/forestrie/go-merklelog/massifs v0.9.0
+	github.com/forestrie/go-merklelog/mmr v0.6.0
 	github.com/forestrie/go-univocity v0.0.0-00010101000000-000000000000
 	github.com/fxamacker/cbor/v2 v2.9.0
 	github.com/stretchr/testify v1.11.1
@@ -28,7 +28,7 @@ require (
 	github.com/ethereum/c-kzg-4844/v2 v2.1.6 // indirect
 	github.com/forestrie/arbor/services/pkgs/logid v0.0.0-00010101000000-000000000000
 	github.com/forestrie/go-merklelog/bloom v0.0.0-00010101000000-000000000000 // indirect
-	github.com/forestrie/go-merklelog/urkle v0.0.0-00010101000000-000000000000 // indirect
+	github.com/forestrie/go-merklelog/urkle v0.0.0-00010101000000-000000000000
 	github.com/forestrie/go-sigv4 v0.0.0-00010101000000-000000000000 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

@@ -9,8 +9,13 @@ import (
 // BuildInclusionProof builds the univocity InclusionProof for the node at
 // nodeIndex in the owner log of mmrSize. The contract verifies the proven
 // root is a member of the owner log's on-chain accumulator, so mmrSize must
-// match the on-chain state the proof will be checked against.
+// match the on-chain state the proof will be checked against, and be a
+// complete mmr size (draft -01 section 5.1), else the error wraps
+// mmr.ErrIncompleteTreeSize.
 func BuildInclusionProof(store NodeGetter, mmrSize, nodeIndex uint64) (InclusionProof, error) {
+	if err := requireCompleteSize(mmrSize); err != nil {
+		return InclusionProof{}, err
+	}
 	if nodeIndex >= mmrSize {
 		return InclusionProof{}, fmt.Errorf("node index %d not in mmr of size %d", nodeIndex, mmrSize)
 	}
