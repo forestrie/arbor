@@ -11,12 +11,9 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// COSE Sign1 unprotected header labels used by Forestrie transparent statements
+// COSE Sign1 unprotected header label used by Forestrie transparent statements
 // (canopy grant/transparent-statement.ts).
-const (
-	headerReceipt        = 396
-	headerForestrieGrant = -65538
-)
+const headerForestrieGrant = -65538
 
 // Inner Forestrie-Grant v0 CBOR map labels (canopy grant/codec.ts, keys 1-6).
 const (
@@ -26,17 +23,6 @@ const (
 	grantKeyMaxHeight  = 4
 	grantKeyMinGrowth  = 5
 	grantKeyGrantData  = 6
-)
-
-// grantKeyObsoleteSigner and grantKeyObsoleteKind are the retired grant keys
-// 7 (signer) and 8 (kind). The grant wire format is keys 0-6 only; grantData
-// is the sole signer binding (owner ruling 2026-09-22, devdocs plan-2609-09
-// decision P2; matches go-univocity's ErrGrantObsoleteKey,
-// https://github.com/forestrie/go-univocity/pull/2). decodeGrantPayload
-// rejects either key on sight instead of ignoring it.
-const (
-	grantKeyObsoleteSigner = 7
-	grantKeyObsoleteKind   = 8
 )
 
 var (

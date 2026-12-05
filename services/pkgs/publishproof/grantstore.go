@@ -38,10 +38,10 @@ const (
 )
 
 // grantKeyObsoleteSigner and grantKeyObsoleteKind are the retired grant keys
-// 7 (signer) and 8 (kind). The grant wire format is keys 0-6 only; grantData
+// 7 (signer) and 8 (kind). The grant wire format is keys 1-6 only; grantData
 // is the sole signer binding (owner ruling 2026-09-22, devdocs plan-2609-09
 // decision P2; matches go-univocity's ErrGrantObsoleteKey,
-// https://github.com/forestrie/go-univocity/pull/2). decodeStoredGrant
+// https://github.com/forestrie/go-univocity/pull/2). DecodeGrantFields
 // rejects either key on sight instead of ignoring it.
 const (
 	grantKeyObsoleteSigner = 7
