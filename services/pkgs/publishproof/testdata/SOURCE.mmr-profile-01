@@ -1,0 +1,11 @@
+mmr-profile-01.json is a copy of forestrie/protocol
+vectors/fixtures/mmr-profile-01.json at commit
+8c4495e9dd07db8db184d20aa2bdf69218882381 (protocol#40, ADR-0077),
+which carries the grant rows of ADR-0072 D3 and ADR-0076.
+Byte for byte; change it only by re-copying from protocol.
+
+sha256:
+  6c384f5efbbd7b79c50afbb9b62a45afcf22d48581d4c56a531a6ffcdfae82ec  mmr-profile-01.json
+
+The univocity service's tests read this copy too
+(services/univocity/src, ../../pkgs/publishproof/testdata).

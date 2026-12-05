@@ -2,11 +2,11 @@ package univocity
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
 	"github.com/forestrie/arbor/services/pkgs/logid"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -82,9 +82,13 @@ type coseSign1 struct {
 	signature []byte
 }
 
-// decodeTransparentStatement mirrors canopy decodeTransparentStatement: the
-// COSE Sign1 payload is SHA-256(embedded grant v0 CBOR) and the embedded grant
-// lives in unprotected header -65538.
+// decodeTransparentStatement mirrors canopy's grant decode: the grant fields
+// live in unprotected header -65538, and the COSE Sign1 payload is the inner
+// hash of those fields, the grant's entry-digest (protocol ADR-0072 D3,
+// https://github.com/forestrie/protocol/blob/main/adr/adr-0072-mmr-profile-01-adoption.md).
+// It decodes the fields first, refusing a non-canonical log id, and then
+// requires the payload to be their inner hash, so the fields it returns are
+// the ones the owner signed.
 func decodeTransparentStatement(raw []byte) (TransparentStatement, error) {
 	if len(raw) == 0 {
 		return TransparentStatement{}, errors.New("empty transparent statement")
@@ -104,21 +108,37 @@ func decodeTransparentStatement(raw []byte) (TransparentStatement, error) {
 			"grant missing unprotected -65538 (grant v0 cbor)",
 		)
 	}
-	digest := sha256.Sum256(embedded)
+	g, err := decodeGrantPayload(embedded)
+	if err != nil {
+		return TransparentStatement{}, err
+	}
+	digest, err := g.innerHash()
+	if err != nil {
+		return TransparentStatement{}, err
+	}
 	if !bytes.Equal(digest[:], cose.payload) {
 		return TransparentStatement{}, errors.New(
 			"grant payload digest does not match embedded grant",
 		)
 	}
-	grant, err := decodeGrantPayload(embedded)
-	if err != nil {
-		return TransparentStatement{}, err
-	}
 	return TransparentStatement{
-		Grant: grant,
+		Grant: g,
 		Raw:   raw,
 		cose:  cose,
 	}, nil
+}
+
+// innerHash is the grant's inner hash, sha256(logId(32) || flags(32) ||
+// maxHeight(8) || minGrowth(8) || ownerLogId(32) || grantData), which its
+// COSE payload must equal (protocol ADR-0072 D3). go-univocity's InnerHash
+// keeps only the last 8 bytes of longer flags, so flags longer than 8 bytes
+// are refused rather than hashed as a shorter value.
+func (g Grant) innerHash() ([32]byte, error) {
+	logWire, ownerWire := g.LogID.ToPaddedWire32(), g.OwnerLogID.ToPaddedWire32()
+	if err := grant.CheckSizes(logWire[:], g.Flags, ownerWire[:]); err != nil {
+		return [32]byte{}, fmt.Errorf("grant fields: %w", err)
+	}
+	return grant.InnerHash(logWire[:], g.Flags, g.MaxHeight, g.MinGrowth, ownerWire[:], g.GrantData), nil
 }
 
 // decodeGrantPayload decodes the inner grant v0 CBOR map (keys 1-6).

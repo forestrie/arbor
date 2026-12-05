@@ -11,6 +11,7 @@ import (
 
 	"github.com/forestrie/arbor/services/pkgs/logid"
 	massifstorage "github.com/forestrie/go-merklelog/massifs/storage"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -42,8 +43,9 @@ type storedGrantOpts struct {
 }
 
 // encodeStoredGrant builds a stored grant transparent statement: a COSE Sign1
-// whose payload is sha256 of the embedded grant v0 CBOR (unprotected -65538),
-// with the sequenced idtimestamp in unprotected -65537.
+// whose payload is the inner hash of the grant fields embedded at unprotected
+// -65538 (protocol ADR-0072 D3), with an idtimestamp in unprotected -65537
+// when o.idts is set.
 func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 	t.Helper()
 	logWire := o.logID.ToPaddedWire32()
@@ -58,7 +60,7 @@ func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 	})
 	require.NoError(t, err)
 
-	digest := sha256.Sum256(grantV0)
+	digest := grant.InnerHash(logWire[:], o.flags, o.maxHeight, o.minGrowth, ownerWire[:], o.grantData)
 	if o.breakDigest {
 		digest[0] ^= 0xff
 	}
@@ -82,7 +84,7 @@ func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 // vectors (testdata/grant_vectors*.json) through decodeStoredGrant directly.
 func encodeStoredGrantFromEmbedded(t *testing.T, embedded, idts []byte) []byte {
 	t.Helper()
-	digest := sha256.Sum256(embedded)
+	digest := embeddedInnerHash(t, embedded)
 	unprotected := map[int64]any{tHeaderForestrieGrant: embedded}
 	if idts != nil {
 		unprotected[tHeaderIdtimestamp] = idts
@@ -91,6 +93,20 @@ func encodeStoredGrantFromEmbedded(t *testing.T, embedded, idts []byte) []byte {
 	out, err := cbor.Marshal(sign1)
 	require.NoError(t, err)
 	return out
+}
+
+// embeddedInnerHash is the inner hash of the grant fields in embedded, read
+// leniently: a body that does not decode, or an absent or mistyped field,
+// hashes as empty or zero, so a body the decoder refuses still gets a
+// payload to be refused under.
+func embeddedInnerHash(t *testing.T, embedded []byte) [32]byte {
+	t.Helper()
+	var m map[int64]any
+	_ = cbor.Unmarshal(embedded, &m)
+	b := func(k int64) []byte { v, _ := m[k].([]byte); return v }
+	u := func(k int64) uint64 { v, _ := m[k].(uint64); return v }
+	return grant.InnerHash(b(tGrantKeyLogID), b(tGrantKeyFlags), u(tGrantKeyMaxHeight),
+		u(tGrantKeyMinGrowth), b(tGrantKeyOwnerLogID), b(tGrantKeyGrantData))
 }
 
 func grantKeyForTest(r, subject logid.UUID, class string) string {
@@ -175,6 +191,25 @@ func TestReadStoredGrantErrors(t *testing.T) {
 		}
 		_, err := ReadStoredGrant(t.Context(), store, r, dataLog)
 		require.ErrorContains(t, err, "digest")
+	})
+
+	// Before -01 the payload was sha256 of the embedded grant CBOR. A grant
+	// signed that way does not carry the inner hash, so it is refused.
+	t.Run("payload is sha256 of the grant CBOR (the -00 form)", func(t *testing.T) {
+		logWire, ownerWire := dataLog.ToPaddedWire32(), r.ToPaddedWire32()
+		embedded, err := cbor.Marshal(map[int64]any{
+			tGrantKeyLogID: logWire[:], tGrantKeyOwnerLogID: ownerWire[:],
+			tGrantKeyFlags: testFlagsExtendData, tGrantKeyMaxHeight: uint64(1000),
+			tGrantKeyMinGrowth: uint64(0), tGrantKeyGrantData: make([]byte, 64),
+		})
+		require.NoError(t, err)
+		digest := sha256.Sum256(embedded)
+		body, err := cbor.Marshal([]any{[]byte{0xa1, 0x01, 0x26},
+			map[int64]any{tHeaderForestrieGrant: embedded}, digest[:], make([]byte, 64)})
+		require.NoError(t, err)
+		store := mapGetter{grantKeyForTest(r, dataLog, "data-log"): body}
+		_, err = ReadStoredGrant(t.Context(), store, r, dataLog)
+		require.ErrorContains(t, err, "grant payload digest does not match embedded grant")
 	})
 
 	t.Run("subject mismatch", func(t *testing.T) {
@@ -346,6 +381,102 @@ func TestDecodeStoredGrant_LogIDHighHalf(t *testing.T) {
 			require.Equal(t, c.key2, got.Grant.OwnerLogId[:])
 			require.Equal(t, logid.FromPaddedWire32(c.key1), got.LogID)
 			require.Equal(t, logid.FromPaddedWire32(c.key2), got.OwnerLogID)
+		})
+	}
+}
+
+// --- protocol -01 grant rows (ADR-0072 D3, ADR-0076) ---
+//
+// testdata/mmr-profile-01.json is forestrie/protocol's -01 vector file (see
+// testdata/SOURCE.mmr-profile-01). Its grant rows are signed by canopy's
+// reference generator: each grant's COSE payload is the inner hash of its
+// -65538 fields, which is also its entry-digest.
+
+// mmrProfile01GrantRow is one transparent_statements row of the -01 vectors.
+type mmrProfile01GrantRow struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Hex    string `json:"transparent_statement_hex"`
+	Expect struct {
+		Result      string `json:"result"`
+		EntryDigest string `json:"entry_digest_hex"`
+		Reason      string `json:"reason"`
+	} `json:"expect"`
+}
+
+// loadMMRProfile01GrantRows returns the grant rows of the -01 vectors at
+// path.
+func loadMMRProfile01GrantRows(t *testing.T, path string) []mmrProfile01GrantRow {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var doc struct {
+		Rows []mmrProfile01GrantRow `json:"transparent_statements"`
+	}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	var grants []mmrProfile01GrantRow
+	for _, r := range doc.Rows {
+		if r.Kind == "grant" {
+			grants = append(grants, r)
+		}
+	}
+	require.NotEmpty(t, grants, "no grant rows in %s", path)
+	return grants
+}
+
+// The verdict decodeStoredGrant gives each -01 grant row. A row the decoder
+// does not judge says why, and is skipped so it stays visible.
+var mmrProfile01GrantVerdicts = map[string]struct {
+	accept bool
+	logID  bool   // refused as ErrGrantLogIDNotCanonical
+	skip   string // not this decoder's verdict
+}{
+	"accept/grant-one-receipt":                    {accept: true},
+	"accept/grant-owner-signature-high-s":         {accept: true},
+	"accept/grant-log-id-uuid-first-byte-ff":      {accept: true},
+	"reject/grant-fields-substituted":             {},
+	"reject/grant-payload-not-inner-hash":         {},
+	"reject/grant-flags-9-bytes":                  {},
+	"reject/grant-65538-absent":                   {},
+	"reject/grant-65538-not-a-byte-string":        {},
+	"reject/grant-65538-array-of-integers":        {},
+	"reject/grant-65538-deeply-nested":            {},
+	"reject/grant-log-id-high-byte-01":            {logID: true},
+	"reject/grant-owner-log-id-high-byte-01":      {logID: true},
+	"reject/grant-log-id-last-high-byte-01":       {logID: true},
+	"reject/grant-owner-log-id-last-high-byte-01": {logID: true},
+	"reject/grant-colliding-with-a-statement":     {logID: true},
+	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-owner-signature":                {skip: "the owner's signature is not checked when decoding"},
+	"reject/grant-owner-log-id-31-bytes":          {skip: "not refused yet: exact field widths (spec section 2.3)"},
+	"reject/grant-flags-7-bytes":                  {skip: "not refused yet: exact field widths (spec section 2.3)"},
+	"reject/grant-65538-keys-out-of-order":        {skip: "not refused yet: deterministic CBOR (spec section 2.3)"},
+}
+
+// TestDecodeStoredGrant_MMRProfile01Vectors decodes the protocol's -01
+// grant rows: a grant decodes only when its signed payload is the inner
+// hash of its fields, and that hash is the row's entry-digest.
+func TestDecodeStoredGrant_MMRProfile01Vectors(t *testing.T) {
+	for _, row := range loadMMRProfile01GrantRows(t, filepath.Join("testdata", "mmr-profile-01.json")) {
+		t.Run(row.Name, func(t *testing.T) {
+			verdict, ok := mmrProfile01GrantVerdicts[row.Name]
+			require.True(t, ok, "grant row %q has no verdict here", row.Name)
+			if verdict.skip != "" {
+				t.Skip(verdict.skip)
+			}
+			got, err := decodeStoredGrant(mustHexBytes(t, row.Hex), requestAuthLog)
+			if !verdict.accept {
+				require.Error(t, err)
+				if verdict.logID {
+					require.ErrorIs(t, err, ErrGrantLogIDNotCanonical)
+				}
+				return
+			}
+			require.NoError(t, err)
+			content, err := got.ContentHash()
+			require.NoError(t, err)
+			require.Equal(t, row.Expect.EntryDigest, hex.EncodeToString(content[:]))
 		})
 	}
 }

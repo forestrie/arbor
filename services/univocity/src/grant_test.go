@@ -136,7 +136,10 @@ func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []b
 		t.Fatalf("encode grant: %v", err)
 	}
 	protected := protectedES256(t)
-	digest := sha256.Sum256(embedded)
+	digest, err := g.innerHash()
+	if err != nil {
+		t.Fatalf("grant inner hash: %v", err)
+	}
 	sig := signSign1(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
 		headerForestrieGrant:  embedded,
@@ -167,7 +170,10 @@ func buildGrantStatementKS256(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant
 		t.Fatalf("encode grant: %v", err)
 	}
 	protected := protectedKS256(t)
-	digest := sha256.Sum256(embedded)
+	digest, err := g.innerHash()
+	if err != nil {
+		t.Fatalf("grant inner hash: %v", err)
+	}
 	sig := signSign1KS256(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
 		headerForestrieGrant:  embedded,
@@ -935,5 +941,103 @@ func TestDecodeGrantPayload_LogIDHighHalf(t *testing.T) {
 				t.Errorf("OwnerLogID = %s, want %s", g.OwnerLogID, want)
 			}
 		})
+	}
+}
+
+// --- protocol -01 grant rows (ADR-0072 D3, ADR-0076) ---
+//
+// The -01 vector file is forestrie/protocol's vectors/fixtures/
+// mmr-profile-01.json, shared with publishproof's tests (see
+// services/pkgs/publishproof/testdata/SOURCE.mmr-profile-01). Its grant rows
+// are signed by canopy's reference generator: each grant's COSE payload is
+// the inner hash of its -65538 fields, which is also its entry-digest.
+
+type mmrProfile01GrantRow struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Hex    string `json:"transparent_statement_hex"`
+	Expect struct {
+		EntryDigest string `json:"entry_digest_hex"`
+	} `json:"expect"`
+}
+
+// The verdict decodeTransparentStatement gives each -01 grant row. A row the
+// decoder does not judge says why, and is skipped so it stays visible.
+var mmrProfile01GrantVerdicts = map[string]struct {
+	accept bool
+	logID  bool   // refused as ErrGrantLogIDNotCanonical
+	skip   string // not this decoder's verdict
+}{
+	"accept/grant-one-receipt":                    {accept: true},
+	"accept/grant-owner-signature-high-s":         {accept: true},
+	"accept/grant-log-id-uuid-first-byte-ff":      {accept: true},
+	"reject/grant-fields-substituted":             {},
+	"reject/grant-payload-not-inner-hash":         {},
+	"reject/grant-flags-9-bytes":                  {},
+	"reject/grant-65538-absent":                   {},
+	"reject/grant-65538-not-a-byte-string":        {},
+	"reject/grant-65538-array-of-integers":        {},
+	"reject/grant-65538-deeply-nested":            {},
+	"reject/grant-log-id-high-byte-01":            {logID: true},
+	"reject/grant-owner-log-id-high-byte-01":      {logID: true},
+	"reject/grant-log-id-last-high-byte-01":       {logID: true},
+	"reject/grant-owner-log-id-last-high-byte-01": {logID: true},
+	"reject/grant-colliding-with-a-statement":     {logID: true},
+	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-owner-signature":                {skip: "the owner's signature is checked by verifyGrantChain, not when decoding"},
+	"reject/grant-owner-log-id-31-bytes":          {skip: "not refused yet: exact field widths (spec section 2.3)"},
+	"reject/grant-flags-7-bytes":                  {skip: "not refused yet: exact field widths (spec section 2.3)"},
+	"reject/grant-65538-keys-out-of-order":        {skip: "not refused yet: deterministic CBOR (spec section 2.3)"},
+}
+
+// TestDecodeTransparentStatement_MMRProfile01Vectors decodes the protocol's
+// -01 grant rows: a grant decodes only when its signed payload is the inner
+// hash of its fields, and that payload is the row's entry-digest.
+func TestDecodeTransparentStatement_MMRProfile01Vectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "pkgs", "publishproof", "testdata", "mmr-profile-01.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Rows []mmrProfile01GrantRow `json:"transparent_statements"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, row := range doc.Rows {
+		if row.Kind != "grant" {
+			continue
+		}
+		n++
+		t.Run(row.Name, func(t *testing.T) {
+			verdict, ok := mmrProfile01GrantVerdicts[row.Name]
+			if !ok {
+				t.Fatalf("grant row %q has no verdict here", row.Name)
+			}
+			if verdict.skip != "" {
+				t.Skip(verdict.skip)
+			}
+			ts, err := decodeTransparentStatement(mustHexBytes(t, row.Hex))
+			if !verdict.accept {
+				if err == nil {
+					t.Fatal("decodeTransparentStatement: want error, got nil")
+				}
+				if verdict.logID && !errors.Is(err, ErrGrantLogIDNotCanonical) {
+					t.Fatalf("want errors.Is(err, ErrGrantLogIDNotCanonical), got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeTransparentStatement: %v", err)
+			}
+			if got := hex.EncodeToString(ts.cose.payload); got != row.Expect.EntryDigest {
+				t.Fatalf("payload %s, want the entry-digest %s", got, row.Expect.EntryDigest)
+			}
+		})
+	}
+	if n == 0 {
+		t.Fatal("no grant rows in the -01 vectors")
 	}
 }

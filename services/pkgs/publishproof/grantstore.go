@@ -3,7 +3,6 @@ package publishproof
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/big"
@@ -16,8 +15,10 @@ import (
 
 // Publish-grant material from the public grant store (plan-2607-02 slice 2).
 //
-// A stored grant is a SCITT transparent statement: a COSE Sign1 whose payload
-// is sha256 of the embedded Forestrie-Grant v0 CBOR (unprotected -65538).
+// A stored grant is a transparent statement: a COSE Sign1 whose payload is
+// the inner hash of the grant fields embedded at unprotected -65538, which is
+// also the grant's entry-digest (protocol ADR-0072 D3,
+// https://github.com/forestrie/protocol/blob/main/adr/adr-0072-mmr-profile-01-adoption.md).
 // Nothing records where the grant was sequenced (devdocs ADR-0075 decision
 // 10): its leaf in the owner log, found by scanning the owner's leaves for
 // the grant's commitment (GrantLeafIndex), supplies the idtimestamp and the
@@ -112,9 +113,11 @@ func ReadStoredGrant(
 		logID, r, massifstorage.ErrDoesNotExist)
 }
 
-// decodeStoredGrant decodes a grant transparent statement (COSE Sign1 with
-// the grant v0 CBOR embedded at unprotected -65538 and its sha256 digest as
-// the payload).
+// decodeStoredGrant decodes a grant transparent statement: a COSE Sign1 with
+// the grant fields embedded at unprotected -65538 and their inner hash as the
+// payload. It decodes the fields, refusing a non-canonical log id first, and
+// then requires the payload to be the inner hash of those fields, so the
+// fields it returns are the ones the owner signed.
 func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	var top any
 	if err := cbor.Unmarshal(raw, &top); err != nil {
@@ -139,11 +142,6 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	if !ok || len(embedded) == 0 {
 		return StoredGrant{}, errors.New("grant missing unprotected -65538 (grant v0 cbor)")
 	}
-	digest := sha256.Sum256(embedded)
-	if !bytes.Equal(digest[:], payload) {
-		return StoredGrant{}, errors.New("grant payload digest does not match embedded grant")
-	}
-
 	var inner any
 	if err := cbor.Unmarshal(embedded, &inner); err != nil {
 		return StoredGrant{}, fmt.Errorf("decode grant payload: %w", err)
@@ -183,7 +181,7 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 		return StoredGrant{}, errors.New("grant grant-data must be a bstr")
 	}
 
-	return StoredGrant{
+	sg := StoredGrant{
 		LogID:      logid.FromPaddedWire32(logWire[:]),
 		OwnerLogID: logid.FromPaddedWire32(ownerWire[:]),
 		Grant: PublishGrant{
@@ -195,7 +193,15 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 			OwnerLogId: ownerWire,
 			GrantData:  grantData,
 		},
-	}, nil
+	}
+	digest, err := sg.ContentHash()
+	if err != nil {
+		return StoredGrant{}, err
+	}
+	if !bytes.Equal(digest[:], payload) {
+		return StoredGrant{}, errors.New("grant payload digest does not match embedded grant")
+	}
+	return sg, nil
 }
 
 // paddedWire32 reads a grant log id, a <=32-byte bstr, left-padded to the

@@ -13,7 +13,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -44,6 +43,7 @@ import (
 	mlcose "github.com/forestrie/go-merklelog/massifs/cose"
 	massifstorage "github.com/forestrie/go-merklelog/massifs/storage"
 	"github.com/forestrie/go-merklelog/mmr"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -126,8 +126,9 @@ func (m avGetter) Get(_ context.Context, key string) ([]byte, error) {
 }
 
 // putPublishedGrant stores a create grant for subject, owned by r, in the
-// publisher's layout: a COSE Sign1 whose payload is sha256 of the embedded
-// grant, with the sequenced idtimestamp in the unprotected header.
+// publisher's layout: a COSE Sign1 whose payload is the inner hash of the
+// grant fields embedded at -65538 (protocol ADR-0072 D3), with the sequenced
+// idtimestamp in the unprotected header.
 func (m *avObjects) putPublishedGrant(t *testing.T, r, subject logid.UUID, flags uint64, idts uint64, grantData []byte) {
 	t.Helper()
 	logWire, ownerWire := subject.ToPaddedWire32(), r.ToPaddedWire32()
@@ -138,7 +139,7 @@ func (m *avObjects) putPublishedGrant(t *testing.T, r, subject logid.UUID, flags
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(embedded)
+	digest := grant.InnerHash(logWire[:], flagBytes, 1000, 0, ownerWire[:], grantData)
 	unprotected := map[int64]any{-65538: embedded}
 	if idts != 0 {
 		unprotected[-65537] = binary.BigEndian.AppendUint64(nil, idts)
