@@ -1,6 +1,7 @@
 package publishproof
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -283,6 +284,19 @@ func mustHexBytes(t *testing.T, s string) []byte {
 	return b
 }
 
+// withoutIdtimestampKey drops key 0 from a grant vector. The vectors carry
+// the response format's idtimestamp, which spec section 2.1 keeps out of the
+// signed payload, and the strict decoder takes exactly keys 1 to 6.
+func withoutIdtimestampKey(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var m map[uint64]any
+	require.NoError(t, cbor.Unmarshal(b, &m))
+	delete(m, 0)
+	out, err := detCBOR(t).Marshal(m)
+	require.NoError(t, err)
+	return out
+}
+
 // TestDecodeStoredGrant_ProtocolVectors decodes the protocol positive
 // vectors (keys 0-6) and checks every field.
 func TestDecodeStoredGrant_ProtocolVectors(t *testing.T) {
@@ -292,7 +306,7 @@ func TestDecodeStoredGrant_ProtocolVectors(t *testing.T) {
 
 	for _, v := range vectors {
 		t.Run(v.Description, func(t *testing.T) {
-			stmt := encodeStoredGrantFromEmbedded(t, mustHexBytes(t, v.ExpectedCBORHex), nil)
+			stmt := encodeStoredGrantFromEmbedded(t, withoutIdtimestampKey(t, mustHexBytes(t, v.ExpectedCBORHex)), nil)
 			got, err := decodeStoredGrant(stmt, requestAuthLog)
 			require.NoError(t, err)
 
@@ -306,6 +320,50 @@ func TestDecodeStoredGrant_ProtocolVectors(t *testing.T) {
 			require.Equal(t, v.MaxHeight, got.Grant.MaxHeight)
 			require.Equal(t, v.MinGrowth, got.Grant.MinGrowth)
 			require.Equal(t, mustHexBytes(t, v.GrantDataHex), got.Grant.GrantData)
+		})
+	}
+}
+
+// TestDecodeStoredGrant_StrictFields re-encodes one signed grant the ways
+// spec section 2.3 refuses (a tagged field, a text string for a byte string,
+// an extra key). Each re-encoding hashes to the same signed payload, so only
+// the strict field decoder tells it from the grant the owner signed.
+func TestDecodeStoredGrant_StrictFields(t *testing.T) {
+	logWire := logid.FromPaddedWire32(append(make([]byte, 16), bytes.Repeat([]byte{7}, 16)...)).ToPaddedWire32()
+	flags := []byte{0, 0, 0, 0, 0, 0, 0, 3}
+	grantData := bytes.Repeat([]byte{9}, 64)
+	digest := grant.InnerHash(logWire[:], flags, 1000, 0, logWire[:], grantData)
+	fields := func(edit func(m map[uint64]any)) []byte {
+		m := map[uint64]any{
+			1: logWire[:], 2: logWire[:], 3: flags,
+			4: uint64(1000), 5: uint64(0), 6: grantData,
+		}
+		edit(m)
+		out, err := detCBOR(t).Marshal(m)
+		require.NoError(t, err)
+		return out
+	}
+	cases := []struct {
+		name string
+		edit func(m map[uint64]any)
+		ok   bool
+	}{
+		{"the signed encoding", func(m map[uint64]any) {}, true},
+		{"key 1 tagged", func(m map[uint64]any) { m[1] = cbor.Tag{Number: 64, Content: logWire[:]} }, false},
+		{"key 6 a text string", func(m map[uint64]any) { m[6] = string(grantData) }, false},
+		{"extra key 9", func(m map[uint64]any) { m[9] = uint64(1) }, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sign1, err := cbor.Marshal([]any{[]byte{0xa1, 0x01, 0x26},
+				map[int64]any{tHeaderForestrieGrant: fields(c.edit)}, digest[:], make([]byte, 64)})
+			require.NoError(t, err)
+			_, err = decodeStoredGrant(sign1, requestAuthLog)
+			if c.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
 		})
 	}
 }

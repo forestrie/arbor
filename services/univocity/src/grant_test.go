@@ -808,6 +808,23 @@ func leftPadBytes(b []byte, n int) []byte {
 	return out
 }
 
+// withoutIdtimestampKey drops key 0 from a grant vector. The vectors carry
+// the response format's idtimestamp, which spec section 2.1 keeps out of the
+// signed payload, and the strict decoder takes exactly keys 1 to 6.
+func withoutIdtimestampKey(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var m map[uint64]any
+	if err := cbor.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, 0)
+	out, err := canonicalCBOR.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // TestDecodeGrantPayload_ProtocolVectors decodes the protocol positive
 // vectors (keys 0-6) and checks every field.
 func TestDecodeGrantPayload_ProtocolVectors(t *testing.T) {
@@ -818,7 +835,7 @@ func TestDecodeGrantPayload_ProtocolVectors(t *testing.T) {
 	}
 	for _, v := range vectors {
 		t.Run(v.Description, func(t *testing.T) {
-			g, err := decodeGrantPayload(mustHexBytes(t, v.ExpectedCBORHex))
+			g, err := decodeGrantPayload(withoutIdtimestampKey(t, mustHexBytes(t, v.ExpectedCBORHex)))
 			if err != nil {
 				t.Fatalf("decodeGrantPayload: %v", err)
 			}

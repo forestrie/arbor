@@ -48,7 +48,7 @@ var (
 	// ErrGrantObsoleteKey is returned by decodeGrantPayload when the map
 	// carries CBOR key 7 (the retired signer field) or key 8 (the retired
 	// kind field). Callers can use errors.Is(err, ErrGrantObsoleteKey).
-	ErrGrantObsoleteKey = errors.New("grant carries an obsolete CBOR key (7 signer or 8 kind)")
+	ErrGrantObsoleteKey = publishproof.ErrGrantObsoleteKey
 
 	// ErrGrantLogIDNotCanonical is returned by decodeGrantPayload when key 1
 	// (logId) or key 2 (ownerLogId) has a non-zero byte in the high 16 bytes
@@ -56,7 +56,7 @@ var (
 	// grant's inner-hash pre-image cannot begin d2 84 as a statement's
 	// data-hash input does (grant_payload_mismatch, protocol ADR-0076,
 	// https://github.com/forestrie/protocol/blob/main/adr/adr-0076-sec-grant-log-ids-have-a-zero-high-half.md).
-	ErrGrantLogIDNotCanonical = errors.New("grant log id has a non-zero high 16 bytes")
+	ErrGrantLogIDNotCanonical = publishproof.ErrGrantLogIDNotCanonical
 )
 
 // Grant is a decoded Forestrie-Grant v0 (the inner CBOR payload, keys 1-6).
@@ -142,50 +142,20 @@ func (g Grant) innerHash() ([32]byte, error) {
 	return grant.InnerHash(logWire[:], g.Flags, g.MaxHeight, g.MinGrowth, ownerWire[:], g.GrantData), nil
 }
 
-// decodeGrantPayload decodes the inner grant v0 CBOR map (keys 1-6).
+// decodeGrantPayload decodes the inner grant v0 CBOR map (keys 1-6) with the
+// strict decoder every arbor verifier shares (publishproof.DecodeGrantFields).
 func decodeGrantPayload(b []byte) (Grant, error) {
-	var top interface{}
-	if err := cbor.Unmarshal(b, &top); err != nil {
-		return Grant{}, fmt.Errorf("decode grant payload: %w", err)
-	}
-	if err := publishproof.CheckDeterministicCBOR(b); err != nil {
-		return Grant{}, fmt.Errorf("grant payload: %w", err)
-	}
-	m := decodeCBORIntKeyMap(top)
-	if m == nil {
-		return Grant{}, errors.New("grant payload must be an int-keyed CBOR map")
-	}
-	if m.has(grantKeyObsoleteSigner) {
-		return Grant{}, fmt.Errorf("grant payload carries retired key %d (signer): %w", grantKeyObsoleteSigner, ErrGrantObsoleteKey)
-	}
-	if m.has(grantKeyObsoleteKind) {
-		return Grant{}, fmt.Errorf("grant payload carries retired key %d (kind): %w", grantKeyObsoleteKind, ErrGrantObsoleteKey)
-	}
-	logID, err := m.logidFromWire(grantKeyLogID)
+	f, err := publishproof.DecodeGrantFields(b)
 	if err != nil {
-		return Grant{}, fmt.Errorf("grant logId (key 1): %w", err)
-	}
-	ownerLogID, err := m.logidFromWire(grantKeyOwnerLogID)
-	if err != nil {
-		return Grant{}, fmt.Errorf("grant ownerLogId (key 2): %w", err)
-	}
-	flags, ok := m.byteSlice(grantKeyFlags)
-	if !ok || len(flags) != 8 {
-		return Grant{}, errors.New("grant flags (key 3) must be an 8-byte bstr")
-	}
-	maxHeight, _ := m.uint(grantKeyMaxHeight)
-	minGrowth, _ := m.uint(grantKeyMinGrowth)
-	grantData, ok := m.byteSlice(grantKeyGrantData)
-	if !ok {
-		grantData = nil
+		return Grant{}, err
 	}
 	return Grant{
-		LogID:      logID,
-		OwnerLogID: ownerLogID,
-		Flags:      flags,
-		MaxHeight:  maxHeight,
-		MinGrowth:  minGrowth,
-		GrantData:  grantData,
+		LogID:      logid.FromPaddedWire32(f.LogID[:]),
+		OwnerLogID: logid.FromPaddedWire32(f.OwnerLogID[:]),
+		Flags:      f.Flags[:],
+		MaxHeight:  f.MaxHeight,
+		MinGrowth:  f.MinGrowth,
+		GrantData:  f.GrantData,
 	}, nil
 }
 
@@ -234,30 +204,4 @@ func asByteSlice(v interface{}) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-}
-
-// logidFromWire decodes a grant log id from its 32-byte wire bstr. The
-// UUID is the low 16 bytes of the 32-byte wire form; a wire form whose high
-// 16 bytes are not zero is refused with ErrGrantLogIDNotCanonical, not
-// truncated to its low half.
-func (m genesisIntMap) logidFromWire(label int) (logid.UUID, error) {
-	wire, ok := m.padded32(label)
-	if !ok {
-		return logid.Zero, errors.New("must be a 32-byte bstr")
-	}
-	if [16]byte(wire[:16]) != [16]byte{} {
-		return logid.Zero, ErrGrantLogIDNotCanonical
-	}
-	return logid.FromPaddedWire32(wire[:]), nil
-}
-
-// padded32 returns a bstr of exactly 32 bytes as a wire log id.
-func (m genesisIntMap) padded32(label int) ([32]byte, bool) {
-	b, ok := m.byteSlice(label)
-	if !ok || len(b) != 32 {
-		return [32]byte{}, false
-	}
-	var out [32]byte
-	copy(out[:], b)
-	return out, true
 }
