@@ -41,9 +41,8 @@ func TestRollForwardInMemoryMatchesReread(t *testing.T) {
 			var b [8]byte
 			binary.BigEndian.PutUint64(b[:], idTimestamp)
 			content := sha256.Sum256(b[:])
-			// The leaf CommitLogGroup builds: SHA-256(idtimestamp ‖ content).
-			leaf := sha256.Sum256(append(b[:], content[:]...))
-			_, err := mc.AddIndexedEntry(leaf[:])
+			// What CommitLogGroup appends: ts-leaf-data and the content hash.
+			_, err := mc.AddIndexedEntry(tsLeafData(idTimestamp), content[:])
 			if errors.Is(err, massifs.ErrMassifFull) {
 				break
 			}

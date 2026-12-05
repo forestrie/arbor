@@ -2,7 +2,6 @@ package publishproof
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +25,7 @@ const rolloverMassifHeight = uint8(3)
 
 // rolledOwnerLog builds a real owner authority log in the R2 object layout that
 // spans >= 2 massifs, indexing each (idtimestamp, contentHash) entry exactly as
-// ranger's committer does (leaf = sha256(idtimestampBe || contentHash)). It
+// ranger's committer does (a -01 leaf over ts-leaf-data, content hash and index). It
 // returns a fresh reader over the committed objects, the full mmr size, and the
 // on-chain accumulator peaks for that size.
 func rolledOwnerLog(t *testing.T, logID []byte, entries []fixtureEntry) (*merklelog.Store, uint64, [][32]byte) {
@@ -54,10 +53,10 @@ func rolledOwnerLog(t *testing.T, logID []byte, entries []fixtureEntry) (*merkle
 
 	var size uint64
 	for _, e := range entries {
-		var idtsBE [8]byte
-		binary.BigEndian.PutUint64(idtsBE[:], e.idts)
-		leaf := sha256.Sum256(append(idtsBE[:], e.contentHash[:]...))
-		size, err = mc.AddIndexedEntry(leaf[:])
+		// The leaf commits the index it lands at, so the oracle's leaf is
+		// built at its own current size, independently of the massif's.
+		leaf := leafCommitment(uint64(len(oracle.nodes)), e)
+		size, err = mc.AddIndexedEntry(massifs.NewTsLeafData(e.idts), e.contentHash[:])
 		if errors.Is(err, massifs.ErrMassifFull) {
 			// Persist the full massif and re-obtain an append context: GetAppendContext
 			// reloads the committed head and reconstructs the peak stack (via
@@ -68,7 +67,7 @@ func rolledOwnerLog(t *testing.T, logID []byte, entries []fixtureEntry) (*merkle
 			require.NoError(t, massifs.CommitContext(ctx, store, &mc))
 			mc, err = massifs.GetAppendContext(ctx, store, 0, rolloverMassifHeight)
 			require.NoError(t, err)
-			size, err = mc.AddIndexedEntry(leaf[:])
+			size, err = mc.AddIndexedEntry(massifs.NewTsLeafData(e.idts), e.contentHash[:])
 		}
 		require.NoError(t, err)
 		require.NoError(t, mc.IndexLeaf(e.idts, e.contentHash[:]))
@@ -97,10 +96,15 @@ func rolledOwnerLog(t *testing.T, logID []byte, entries []fixtureEntry) (*merkle
 	return reader, size, acc
 }
 
-func leafCommitment(e fixtureEntry) [32]byte {
-	var idtsBE [8]byte
-	binary.BigEndian.PutUint64(idtsBE[:], e.idts)
-	return sha256.Sum256(append(idtsBE[:], e.contentHash[:]...))
+// leafCommitment is the leaf value of the entry stored at the node index: the
+// -01 leaf (draft section 4.3) over ts-leaf-data 0x01 || idtimestamp, the
+// content hash as entry-digest, and the index.
+func leafCommitment(index uint64, e fixtureEntry) [32]byte {
+	leaf, err := mmr.LeafValue(index, massifs.NewTsLeafData(e.idts), e.contentHash[:])
+	if err != nil {
+		panic(err)
+	}
+	return [32]byte(leaf)
 }
 
 // A grant whose leaf lives in a massif past the first one is located at its
@@ -137,7 +141,7 @@ func TestScanGrantLeafMultiMassifProvesAgainstAccumulator(t *testing.T) {
 	gl, found, _, err := ScanGrantLeaf(ctx, reader, target.contentHash, 0)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, leafCommitment(target), gl.Leaf)
+	require.Equal(t, leafCommitment(gl.MMRIndex, target), gl.Leaf)
 
 	// The correct global index is first-massif-index + local ordinal, taken from
 	// massif 1's own start header.

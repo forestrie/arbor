@@ -119,10 +119,13 @@ func appendLeaves(t *testing.T, store *memSealStore, n int) {
 	mc, err := massifs.GetAppendContext(ctx, store, 0, testHeight)
 	require.NoError(t, err)
 	for i := 0; i < n; i++ {
+		// A leaf's ts-leaf-data is 0x01 || idtimestamp, and the leaf table
+		// keeps the idtimestamp, so ids rise through the log.
+		idts := mc.GetLastIDTimestamp() + 1
 		leaf := make([]byte, 8)
-		binary.BigEndian.PutUint64(leaf, uint64(i))
+		binary.BigEndian.PutUint64(leaf, idts)
 		sum := sha256.Sum256(leaf)
-		_, err := mc.AddIndexedEntry(sum[:])
+		_, err := mc.AddEntry(massifs.NewTsLeafData(idts), idts, nil, nil, nil, sum[:])
 		if err == nil {
 			continue
 		}
@@ -130,7 +133,7 @@ func appendLeaves(t *testing.T, store *memSealStore, n int) {
 		require.NoError(t, massifs.CommitContext(ctx, store, &mc))
 		mc, err = massifs.GetAppendContext(ctx, store, 0, testHeight)
 		require.NoError(t, err)
-		_, err = mc.AddIndexedEntry(sum[:])
+		_, err = mc.AddEntry(massifs.NewTsLeafData(idts), idts, nil, nil, nil, sum[:])
 		require.NoError(t, err)
 	}
 	require.NoError(t, massifs.CommitContext(ctx, store, &mc))

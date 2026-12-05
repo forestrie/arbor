@@ -25,6 +25,12 @@ type LogGroup struct {
 
 // Entry represents a single queue entry.
 // Wire format: [contentHash, extra0, extra1, extra2, extra3].
+//
+// ContentHash is the entry-digest of draft -01 (ADR-0072 D2): the 32 bytes
+// canopy computes for the statement (FOR-753) and enqueues. Ranger does not
+// hash it again. The MMR leaf commits to it together with the ts-leaf-data
+// 0x01 || idtimestamp and the index the leaf is stored at, and the massif's
+// leaf table keeps it beside the idtimestamp.
 type Entry struct {
 	ContentHash []byte
 	Extra0      []byte // may be nil

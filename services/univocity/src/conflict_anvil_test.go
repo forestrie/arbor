@@ -12,11 +12,11 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// These tests run univocity against the real univocity contract (release
-// v0.3.0) on anvil: the contract's ABI, its LogRegistered event and its
-// logConfig decoding, rather than a mock chain. A log whose first
-// registration on chain differs from univocity's claim is conflicted, final,
-// and raises the alarm (devdocs ADR-0075 decision 8).
+// These tests run univocity against the real univocity contract (the
+// release anvilRelease names) on anvil: the contract's ABI, its
+// LogRegistered event and its logConfig decoding, rather than a mock chain.
+// A log whose first registration on chain differs from univocity's claim is
+// conflicted, final, and raises the alarm (devdocs ADR-0075 decision 8).
 
 // univocityOnAnvil is a deployed forest R with univocity wired to it.
 type univocityOnAnvil struct {
@@ -30,8 +30,8 @@ type univocityOnAnvil struct {
 
 func newUnivocityOnAnvil(t *testing.T) *univocityOnAnvil {
 	t.Helper()
-	R := testLogID(1)
-	f := newAvForest(t, R)
+	f := newAvForest(t)
+	R := f.R
 	f.publishRoot()
 
 	pool, err := NewContractClients(map[uint64]string{f.chain.chainID.Uint64(): f.rpcURL})

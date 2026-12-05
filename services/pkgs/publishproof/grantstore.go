@@ -3,7 +3,6 @@ package publishproof
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/big"
@@ -16,8 +15,10 @@ import (
 
 // Publish-grant material from the public grant store (plan-2607-02 slice 2).
 //
-// A stored grant is a SCITT transparent statement: a COSE Sign1 whose payload
-// is sha256 of the embedded Forestrie-Grant v0 CBOR (unprotected -65538).
+// A stored grant is a transparent statement: a COSE Sign1 whose payload is
+// the inner hash of the grant fields embedded at unprotected -65538, which is
+// also the grant's entry-digest (protocol ADR-0072 D3,
+// https://github.com/forestrie/protocol/blob/main/adr/adr-0072-mmr-profile-01-adoption.md).
 // Nothing records where the grant was sequenced (devdocs ADR-0075 decision
 // 10): its leaf in the owner log, found by scanning the owner's leaves for
 // the grant's commitment (GrantLeafIndex), supplies the idtimestamp and the
@@ -37,10 +38,10 @@ const (
 )
 
 // grantKeyObsoleteSigner and grantKeyObsoleteKind are the retired grant keys
-// 7 (signer) and 8 (kind). The grant wire format is keys 0-6 only; grantData
+// 7 (signer) and 8 (kind). The grant wire format is keys 1-6 only; grantData
 // is the sole signer binding (owner ruling 2026-09-22, devdocs plan-2609-09
 // decision P2; matches go-univocity's ErrGrantObsoleteKey,
-// https://github.com/forestrie/go-univocity/pull/2). decodeStoredGrant
+// https://github.com/forestrie/go-univocity/pull/2). DecodeGrantFields
 // rejects either key on sight instead of ignoring it.
 const (
 	grantKeyObsoleteSigner = 7
@@ -51,6 +52,15 @@ const (
 // payload map carries CBOR key 7 (the retired signer field) or key 8 (the
 // retired kind field). Callers can use errors.Is(err, ErrGrantObsoleteKey).
 var ErrGrantObsoleteKey = errors.New("grant carries an obsolete CBOR key (7 signer or 8 kind)")
+
+// ErrGrantLogIDNotCanonical is returned by decodeStoredGrant when grant key 1
+// (logId) or key 2 (ownerLogId) has a non-zero byte in the high 16 bytes of
+// its 32-byte wire form. A log id is its UUID in the low half, so a grant's
+// inner-hash pre-image cannot begin d2 84 as a statement's data-hash input
+// does (grant_payload_mismatch, protocol ADR-0076,
+// https://github.com/forestrie/protocol/blob/main/adr/adr-0076-sec-grant-log-ids-have-a-zero-high-half.md).
+// univocity v0.6.0 reverts GrantLogIdNotCanonical on the same rule.
+var ErrGrantLogIDNotCanonical = errors.New("grant log id has a non-zero high 16 bytes")
 
 // Grant-class request values (univocity constants.sol: high 32 bits of the
 // caller-supplied request select the log kind for first checkpoints).
@@ -103,9 +113,11 @@ func ReadStoredGrant(
 		logID, r, massifstorage.ErrDoesNotExist)
 }
 
-// decodeStoredGrant decodes a grant transparent statement (COSE Sign1 with
-// the grant v0 CBOR embedded at unprotected -65538 and its sha256 digest as
-// the payload).
+// decodeStoredGrant decodes a grant transparent statement: a COSE Sign1 with
+// the grant fields embedded at unprotected -65538 and their inner hash as the
+// payload. It decodes the fields, refusing a non-canonical log id first, and
+// then requires the payload to be the inner hash of those fields, so the
+// fields it returns are the ones the owner signed.
 func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	var top any
 	if err := cbor.Unmarshal(raw, &top); err != nil {
@@ -130,51 +142,14 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	if !ok || len(embedded) == 0 {
 		return StoredGrant{}, errors.New("grant missing unprotected -65538 (grant v0 cbor)")
 	}
-	digest := sha256.Sum256(embedded)
-	if !bytes.Equal(digest[:], payload) {
-		return StoredGrant{}, errors.New("grant payload digest does not match embedded grant")
+	f, err := DecodeGrantFields(embedded)
+	if err != nil {
+		return StoredGrant{}, err
 	}
+	logWire, ownerWire := f.LogID, f.OwnerLogID
+	flags, maxHeight, minGrowth, grantData := f.Flags[:], f.MaxHeight, f.MinGrowth, f.GrantData
 
-	var inner any
-	if err := cbor.Unmarshal(embedded, &inner); err != nil {
-		return StoredGrant{}, fmt.Errorf("decode grant payload: %w", err)
-	}
-	m := intKeyMap(inner)
-	if m == nil {
-		return StoredGrant{}, errors.New("grant payload must be an int-keyed CBOR map")
-	}
-	if _, ok := m[grantKeyObsoleteSigner]; ok {
-		return StoredGrant{}, fmt.Errorf("grant payload carries retired key %d (signer): %w", grantKeyObsoleteSigner, ErrGrantObsoleteKey)
-	}
-	if _, ok := m[grantKeyObsoleteKind]; ok {
-		return StoredGrant{}, fmt.Errorf("grant payload carries retired key %d (kind): %w", grantKeyObsoleteKind, ErrGrantObsoleteKey)
-	}
-	logWire, ok := paddedWire32(m, grantKeyLogID)
-	if !ok {
-		return StoredGrant{}, errors.New("grant log-id must be a <=32-byte bstr")
-	}
-	ownerWire, ok := paddedWire32(m, grantKeyOwnerLogID)
-	if !ok {
-		return StoredGrant{}, errors.New("grant owner-log-id must be a <=32-byte bstr")
-	}
-	flags, ok := asBytes(m[grantKeyFlags])
-	if !ok || len(flags) == 0 || len(flags) > 8 {
-		return StoredGrant{}, errors.New("grant flags must be a 1..8-byte bstr")
-	}
-	maxHeight, ok := mapUint(m, grantKeyMaxHeight)
-	if !ok {
-		return StoredGrant{}, errors.New("grant max-height must be an unsigned int")
-	}
-	minGrowth, ok := mapUint(m, grantKeyMinGrowth)
-	if !ok {
-		return StoredGrant{}, errors.New("grant min-growth must be an unsigned int")
-	}
-	grantData, ok := asBytes(m[grantKeyGrantData])
-	if !ok {
-		return StoredGrant{}, errors.New("grant grant-data must be a bstr")
-	}
-
-	return StoredGrant{
+	sg := StoredGrant{
 		LogID:      logid.FromPaddedWire32(logWire[:]),
 		OwnerLogID: logid.FromPaddedWire32(ownerWire[:]),
 		Grant: PublishGrant{
@@ -186,23 +161,128 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 			OwnerLogId: ownerWire,
 			GrantData:  grantData,
 		},
-	}, nil
-}
-
-// paddedWire32 reads a <=32-byte bstr left-padded to the 32-byte wire form.
-func paddedWire32(m map[int]any, label int) ([32]byte, bool) {
-	b, ok := asBytes(m[label])
-	if !ok || len(b) == 0 || len(b) > 32 {
-		return [32]byte{}, false
 	}
-	var out [32]byte
-	copy(out[32-len(b):], b)
-	return out, true
+	digest, err := sg.ContentHash()
+	if err != nil {
+		return StoredGrant{}, err
+	}
+	if !bytes.Equal(digest[:], payload) {
+		return StoredGrant{}, errors.New("grant payload digest does not match embedded grant")
+	}
+	return sg, nil
 }
 
-// ContentHash returns the grant's sequencing content hash (the grant
-// InnerHash): the value ranger commits under the grant's idtimestamp, so the
-// mmr leaf is sha256(idtimestampBe || ContentHash).
+// GrantFields are the -65538 fields of a grant, at their fixed wire widths.
+type GrantFields struct {
+	LogID      [32]byte
+	OwnerLogID [32]byte
+	Flags      [8]byte
+	MaxHeight  uint64
+	MinGrowth  uint64
+	GrantData  []byte
+}
+
+// DecodeGrantFields strictly decodes the -65538 bytes of a grant (spec
+// section 2.3): deterministic CBOR (CheckDeterministicCBOR), a map of
+// exactly keys 1 to 6, keys 1 and 2 an untagged bstr of 32 bytes with a zero
+// high half (ErrGrantLogIDNotCanonical otherwise), key 3 an untagged bstr of
+// 8 bytes, keys 4 and 5 unsigned integers and key 6 an untagged bstr. Keys 7
+// and 8 are refused with ErrGrantObsoleteKey. A grant so decoded has one
+// acceptable encoding, so every verifier reaches the same verdict on it.
+func DecodeGrantFields(embedded []byte) (GrantFields, error) {
+	if err := CheckDeterministicCBOR(embedded); err != nil {
+		return GrantFields{}, fmt.Errorf("grant payload: %w", err)
+	}
+	var inner any
+	if err := cbor.Unmarshal(embedded, &inner); err != nil {
+		return GrantFields{}, fmt.Errorf("decode grant payload: %w", err)
+	}
+	raw, ok := inner.(map[any]any)
+	if !ok {
+		return GrantFields{}, errors.New("grant payload must be an int-keyed CBOR map")
+	}
+	m := make(map[uint64]any, len(raw))
+	for k, v := range raw {
+		key, ok := k.(uint64)
+		if !ok {
+			return GrantFields{}, errors.New("grant payload keys must be unsigned integers")
+		}
+		m[key] = v
+	}
+	if _, ok := m[grantKeyObsoleteSigner]; ok {
+		return GrantFields{}, fmt.Errorf("grant payload carries retired key %d (signer): %w", grantKeyObsoleteSigner, ErrGrantObsoleteKey)
+	}
+	if _, ok := m[grantKeyObsoleteKind]; ok {
+		return GrantFields{}, fmt.Errorf("grant payload carries retired key %d (kind): %w", grantKeyObsoleteKind, ErrGrantObsoleteKey)
+	}
+	if len(m) != 6 {
+		return GrantFields{}, errors.New("grant payload must carry exactly keys 1 to 6")
+	}
+	var f GrantFields
+	for _, c := range []struct {
+		key  uint64
+		name string
+		dst  []byte
+	}{
+		{grantKeyLogID, "log-id", f.LogID[:]},
+		{grantKeyOwnerLogID, "owner-log-id", f.OwnerLogID[:]},
+		{grantKeyFlags, "flags", f.Flags[:]},
+	} {
+		b, ok := m[c.key].([]byte)
+		if !ok || len(b) != len(c.dst) {
+			return GrantFields{}, fmt.Errorf("grant %s (key %d) must be a %d-byte bstr", c.name, c.key, len(c.dst))
+		}
+		copy(c.dst, b)
+	}
+	for _, id := range [][32]byte{f.LogID, f.OwnerLogID} {
+		if [16]byte(id[:16]) != [16]byte{} {
+			return GrantFields{}, ErrGrantLogIDNotCanonical
+		}
+	}
+	if f.MaxHeight, ok = m[grantKeyMaxHeight].(uint64); !ok {
+		return GrantFields{}, errors.New("grant max-height (key 4) must be an unsigned int")
+	}
+	if f.MinGrowth, ok = m[grantKeyMinGrowth].(uint64); !ok {
+		return GrantFields{}, errors.New("grant min-growth (key 5) must be an unsigned int")
+	}
+	if f.GrantData, ok = m[grantKeyGrantData].([]byte); !ok {
+		return GrantFields{}, errors.New("grant grant-data (key 6) must be a bstr")
+	}
+	return f, nil
+}
+
+// CheckDeterministicCBOR refuses b unless it is core deterministic CBOR (RFC
+// 8949 section 4.2) with no duplicate map keys: it decodes b, re-encodes the
+// result deterministically and requires the same bytes. Spec section 2.3 has
+// a grant verifier refuse -65538 fields that are not deterministic CBOR, so
+// a grant has one acceptable encoding.
+func CheckDeterministicCBOR(b []byte) error {
+	dm, err := cbor.DecOptions{DupMapKey: cbor.DupMapKeyEnforcedAPF}.DecMode()
+	if err != nil {
+		return err
+	}
+	em, err := cbor.CoreDetEncOptions().EncMode()
+	if err != nil {
+		return err
+	}
+	var v any
+	if err := dm.Unmarshal(b, &v); err != nil {
+		return fmt.Errorf("not deterministic CBOR: %w", err)
+	}
+	again, err := em.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("not deterministic CBOR: %w", err)
+	}
+	if !bytes.Equal(again, b) {
+		return errors.New("not deterministic CBOR: re-encoding differs")
+	}
+	return nil
+}
+
+// ContentHash returns the grant's sequencing content hash, its entry-digest
+// (the grant InnerHash, ADR-0072 D3): the value ranger commits under the
+// grant's idtimestamp, so the mmr leaf at node index i is
+// mmr.LeafValue(i, 0x01 || idtimestampBe, ContentHash).
 func (g StoredGrant) ContentHash() ([32]byte, error) {
 	if g.Grant.Grant == nil || g.Grant.Grant.Sign() < 0 || g.Grant.Grant.BitLen() > 64 {
 		return [32]byte{}, errors.New("grant flags must be a non-negative value fitting 8 bytes")

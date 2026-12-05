@@ -1,0 +1,4 @@
+mmr-profile-01.json is a copy of forestrie/protocol
+vectors/fixtures/mmr-profile-01.json at commit
+a81bbd4f16403653b2a12d3bc0281c20fc39c6c7 (protocol#38, ADR-0075).
+Byte for byte; change it only by re-copying from protocol.

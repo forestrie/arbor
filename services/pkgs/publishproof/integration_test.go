@@ -30,11 +30,13 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/forestrie/arbor/services/pkgs/delegationcert"
+	"github.com/forestrie/arbor/services/pkgs/logid"
 	"github.com/forestrie/arbor/services/pkgs/s3storage/merklelog"
 	"github.com/forestrie/go-merklelog/massifs"
 	mlcose "github.com/forestrie/go-merklelog/massifs/cose"
 	massifstorage "github.com/forestrie/go-merklelog/massifs/storage"
 	"github.com/forestrie/go-merklelog/mmr"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -112,6 +114,9 @@ type fixtureLog struct {
 	// this log; each seal chains its consistency proof from here (one seal ->
 	// one proof).
 	sealedSize uint64
+	// nextIDTS is the last idtimestamp the fixture issued; addDigests rises
+	// from it.
+	nextIDTS uint64
 	// onchainProof, when set, is embedded in each checkpoint's unprotected
 	// header exactly as the production sealer embeds the lease's on-chain
 	// delegation material (plan-0003).
@@ -145,27 +150,53 @@ func newFixtureLog(t *testing.T, client *memObjectClient, logID []byte, sealer *
 	return &fixtureLog{t: t, client: client, logID: logID, store: store, mc: mc, signer: sealer}
 }
 
-// addLeaves appends pre-hashed leaf values and returns the resulting mmr size.
-func (f *fixtureLog) addLeaves(leaves ...[32]byte) uint64 {
+// addDigests appends entries with the given entry-digests, under idtimestamps
+// that rise with each call, and returns the resulting mmr size. Each leaf is
+// built by go-merklelog from the idtimestamp and digest at the index it lands
+// at (draft -01 section 4.3), and the leaf table keeps the idtimestamp.
+func (f *fixtureLog) addDigests(digests ...[32]byte) uint64 {
 	var size uint64
 	var err error
-	for _, leaf := range leaves {
-		size, err = f.mc.AddIndexedEntry(leaf[:])
+	for _, digest := range digests {
+		f.nextIDTS++
+		size, err = f.mc.AddEntry(
+			massifs.NewTsLeafData(f.nextIDTS), f.nextIDTS, nil, nil, nil, digest[:])
 		require.NoError(f.t, err)
 	}
 	return size
 }
 
+// addGrant appends the grant as the authority log holds it: an entry whose
+// entry-digest is the grant's inner hash (ADR-0072 D3), sequenced under idts.
+// It returns the resulting mmr size, and requires the stored leaf to be the
+// grant's LeafCommitment at the node index it landed at, as univocity
+// recomputes it.
+func (f *fixtureLog) addGrant(g PublishGrant, idts [8]byte) uint64 {
+	var flags [8]byte
+	g.Grant.FillBytes(flags[:])
+	inner := grant.InnerHash(g.LogId[:], flags[:], g.MaxHeight, g.MinGrowth, g.OwnerLogId[:], g.GrantData)
+	index := f.mc.RangeCount()
+	id := binary.BigEndian.Uint64(idts[:])
+	size, err := f.mc.AddEntry(massifs.NewTsLeafData(id), id, nil, nil, nil, inner[:])
+	require.NoError(f.t, err)
+	want, err := g.LeafCommitment(index, idts)
+	require.NoError(f.t, err)
+	got, err := f.mc.Get(index)
+	require.NoError(f.t, err)
+	require.Equal(f.t, want[:], got, "stored grant leaf is its commitment at node %d", index)
+	f.nextIDTS = max(f.nextIDTS, id)
+	return size
+}
+
 // addEntry appends and indexes one entry exactly as the ranger committer
-// does: the mmr leaf is sha256(idtimestampBe || contentHash) and the v2 index
+// does: the mmr leaf commits ts-leaf-data 0x01 || idtimestamp, the content
+// hash as the entry-digest and the index it lands at, and the v2 index
 // records the (idtimestamp, contentHash) pair at the leaf ordinal.
 func (f *fixtureLog) addEntry(idts uint64, contentHash [32]byte) uint64 {
-	var be [8]byte
-	binary.BigEndian.PutUint64(be[:], idts)
-	leaf := sha256.Sum256(append(be[:], contentHash[:]...))
-	size, err := f.mc.AddIndexedEntry(leaf[:])
+	size, err := f.mc.AddIndexedEntry(massifs.NewTsLeafData(idts), contentHash[:])
 	require.NoError(f.t, err)
 	require.NoError(f.t, f.mc.IndexLeaf(idts, contentHash[:]))
+	f.nextIDTS = max(f.nextIDTS, idts)
 	return size
 }
 
@@ -183,7 +214,7 @@ func (f *fixtureLog) commitAndSeal() {
 	proof, err := massifs.BuildConsistencyProof(&f.mc, f.sealedSize, size)
 	require.NoError(f.t, err)
 	opts := []massifs.CheckpointSignOption{
-		massifs.WithPeakReceipts([]byte("publishproof-test-key")),
+		massifs.WithPeakReceipts(testPeakReceipts(f.t, f.signer.coseSigner, &f.mc, size, peaks)),
 	}
 	if f.onchainProof != nil {
 		raw, err := cbor.Marshal(f.onchainProof)
@@ -287,8 +318,27 @@ func deployUnivocity(t *testing.T, client *ethclient.Client, signer common.Addre
 	return deployUnivocityKey(t, client, algKS256, signer.Bytes())
 }
 
+// univocityRelease is the univocity release every anvil harness in this
+// package deploys: v0.6.0, the first that verifies MMR profile -01 leaves
+// (protocol ADR-0072, FOR-754). The fixtures write -01 leaves, as ranger and
+// go-merklelog now do, and no -00 release (v0.5.0 or earlier) verifies them.
+// No harness here tests -00 behaviour on purpose, so none keeps a -00
+// release.
+const univocityRelease = "v0.6.0"
+
 func deployUnivocityKey(t *testing.T, client *ethclient.Client, bootstrapAlg int64, bootstrapKey []byte) *chainHarness {
-	return deployUnivocityRelease(t, client, "v0.2.0", bootstrapAlg, bootstrapKey)
+	return deployUnivocityRelease(t, client, univocityRelease, bootstrapAlg, bootstrapKey)
+}
+
+// rootLogID is the instance's -01 root log id (plan-2611-13 decision V47):
+// the mnemonic UUID of its address, the address's first 16 bytes, as
+// univocity's scripts/es256_common.py mnemonic_uuid_from_address derives
+// it. Its 32-byte wire form is those bytes left-padded with zeros, so the
+// high half is zero (protocol ADR-0076).
+func (h *chainHarness) rootLogID() logid.UUID {
+	var id logid.UUID
+	copy(id[:], h.contract[:logid.Size])
+	return id
 }
 
 // deployUnivocityRelease deploys ImutableUnivocity from the release's deploy
@@ -395,6 +445,37 @@ func signReceiptKS256(t *testing.T, key *ecdsa.PrivateKey, protected []byte, fin
 	return sig
 }
 
+// receiptHeaderKS256 is a KS256 checkpoint receipt's protected header as the
+// -01 contract reads it: alg, vds 3 (the MMR profile, protocol ADR-0072 D7)
+// and the signed tree-size-2 (ADR-0066), its labels in bytewise order.
+func receiptHeaderKS256(t *testing.T, size2 uint64) []byte {
+	t.Helper()
+	em, err := cbor.CoreDetEncOptions().EncMode()
+	require.NoError(t, err)
+	raw, err := em.Marshal(map[int64]any{
+		1:                                algKS256,
+		395:                              massifs.VDSMMRProfile,
+		massifs.CheckpointLabelTreeSize2: size2,
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// ks256Receipt is the consistency receipt the KS256 log signer signs
+// directly, with no delegation, over sealed's accumulator.
+func ks256Receipt(
+	t *testing.T, key *ecdsa.PrivateKey, sealed SealedState, proof ConsistencyProof,
+) ConsistencyReceipt {
+	t.Helper()
+	header := receiptHeaderKS256(t, sealed.MMRSize)
+	return ConsistencyReceipt{
+		ProtectedHeader:   header,
+		Signature:         signReceiptKS256(t, key, header, sealed.Accumulator),
+		ConsistencyProofs: []ConsistencyProof{proof},
+		DelegationProof:   emptyDelegation(),
+	}
+}
+
 // --- the tracer bullet -------------------------------------------------------
 
 const (
@@ -412,6 +493,8 @@ var (
 	gcDataLog = new(big.Int).Lsh(big.NewInt(2), 224)
 )
 
+// protectedKS256 is the protected header {1: -65799} of a KS256 on-chain
+// delegation proof (delegationVerifier.sol).
 var protectedKS256 = []byte{0xa1, 0x01, 0x3a, 0x00, 0x01, 0x01, 0x06}
 
 func idTimestamp(n uint64) [8]byte {
@@ -443,7 +526,8 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 
 	harness := deployUnivocity(t, client, signerAddr)
 
-	rootLogID := mustHex(t, "000102030405060708090a0b0c0d0e0f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "101112131415161718191a1b1c1d1e1f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -458,8 +542,6 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -471,8 +553,6 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	sealer := newFixtureSealer(t)
 	objects := newMemObjectClient()
@@ -480,7 +560,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	// Authority log: the root grant, sealed, then extended with the target
 	// grant and sealed again.
 	authority := newFixtureLog(t, objects, rootLogID, sealer)
-	require.Equal(t, uint64(1), authority.addLeaves(leafG0))
+	require.Equal(t, uint64(1), authority.addGrant(g0, idt0))
 	authority.commitAndSeal()
 
 	// Bootstrap the root log on-chain (deploy-time setup per plan D3).
@@ -488,12 +568,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), sealed.MMRSize)
 	calldata, err := EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -506,7 +581,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.Equal(t, uint64(1), state.Size)
 
 	// Extend the authority log with the target grant leaf.
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	require.Equal(t, uint64(3), authoritySize)
 	authority.commitAndSeal()
 
@@ -514,12 +589,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -544,7 +614,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 		leaf := bytes32FromLow(t, fmt.Sprintf("%02x", 0xd0+i))
 		dataLeaves = append(dataLeaves, leaf)
 	}
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	require.Equal(t, uint64(4), firstSize)
 	target.commitAndSeal()
 
@@ -552,12 +622,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, firstSize, sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		grantInclusion,
 		idt1,
 		gTarget,
@@ -571,7 +636,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.Equal(t, sealed.Accumulator, state.Accumulator)
 
 	// Extend the target log: two more entries, sealed, published.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	require.Greater(t, extendSize, firstSize)
 	target.commitAndSeal()
 
@@ -579,12 +644,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, extendSize, sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		grantInclusion,
 		idt1,
 		gTarget,
@@ -651,7 +711,8 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 
 	harness := deployUnivocity(t, client, signerAddr)
 
-	rootLogID := mustHex(t, "202122232425262728292a2b2c2d2e2f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "303132333435363738393a3b3c3d3e3f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -666,8 +727,6 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -679,8 +738,6 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		GrantData:  signerAddr.Bytes(),
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	sealer := newFixtureSealer(t)
 	objects := newMemObjectClient()
@@ -688,18 +745,13 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	// Authority log: root grant + target grant, published KS256-direct (the
 	// root signs those receipts; delegation is exercised on the target log).
 	authority := newFixtureLog(t, objects, rootLogID, sealer)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 
 	proof, sealed, err := BuildCheckpointProof(ctx, authority.reader(), 0, 0)
 	require.NoError(t, err)
 	calldata, err := EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -707,18 +759,13 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	harness.publishCheckpoint(calldata, "bootstrap root log")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 
 	proof, sealed, err = BuildCheckpointProof(ctx, authority.reader(), 1, 0)
 	require.NoError(t, err)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -758,7 +805,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 		return state
 	}
 
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	sealedState := publishSealedCheckpoint("delegated first target checkpoint")
 	require.Equal(t, firstSize, sealedState.MMRSize)
@@ -770,7 +817,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 
 	// Extend and publish the next seal: the checkpoint's own proof chains
 	// from the previous sealed size, matching the on-chain state.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState = publishSealedCheckpoint("delegated extend target checkpoint")
 	require.Equal(t, extendSize, sealedState.MMRSize)
@@ -804,7 +851,8 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	harness := deployUnivocityKey(t, client, algES256, rootPub)
 
-	rootLogID := mustHex(t, "404142434445464748494a4b4c4d4e4f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "505152535455565758595a5b5c5d5e5f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -819,8 +867,6 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  rootPub,
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -832,8 +878,6 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  rootPub,
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	objects := newMemObjectClient()
 
@@ -854,11 +898,11 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// Authority log: root-signed seals published directly (no delegation).
 	authority := newFixtureLog(t, objects, rootLogID, root)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "bootstrap root log (ES256 direct)")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "extend authority with target grant")
 
@@ -897,7 +941,7 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		dataLeaves = append(dataLeaves, bytes32FromLow(t, fmt.Sprintf("%02x", 0xf0+i)))
 	}
 
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	sealedState := publishSealed(target, grantInclusion, idt1, gTarget, "delegated first target checkpoint (ES256 root)")
 	require.Equal(t, firstSize, sealedState.MMRSize)
@@ -907,7 +951,7 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	require.Equal(t, firstSize, state.Size)
 	require.Equal(t, sealedState.Accumulator, state.Accumulator)
 
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState = publishSealed(target, grantInclusion, idt1, gTarget, "delegated extend target checkpoint (ES256 root)")
 	require.Equal(t, extendSize, sealedState.MMRSize)
@@ -987,14 +1031,15 @@ func syntheticWebauthnDelegationProof(
 
 // TestWebAuthnRootDelegatedPublishFromSealedCheckpoints is the plan-2608-13
 // phase-3 end-to-end: a passkey-rooted (ALG_ES256_WEBAUTHN) user log's
-// checkpoint publishes against the v0.2.0 bytecode. The operator's ES256
-// authority root bootstraps the contract and seals the authority log; the
-// user's P-256 "passkey" signs the on-chain delegation as a synthetic
-// WebAuthn assertion authorizing a delegated ES256 sealing key; the sealed
-// checkpoint carries the proof — 3-element algData included — in its
-// unprotected header, and the publisher's decode of the stored object is the
-// exact calldata the contract accepts. The target grant sets the UV policy
-// flag, so the contract's user-verification check is exercised, not skipped.
+// checkpoint publishes against the univocityRelease bytecode. The
+// operator's ES256 authority root bootstraps the contract and seals the
+// authority log; the user's P-256 "passkey" signs the on-chain delegation
+// as a synthetic WebAuthn assertion authorizing a delegated ES256 sealing
+// key; the sealed checkpoint carries the proof — 3-element algData
+// included — in its unprotected header, and the publisher's decode of the
+// stored object is the exact calldata the contract accepts. The target
+// grant sets the UV policy flag, so the contract's user-verification check
+// is exercised, not skipped.
 func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	ctx := t.Context()
 	client := startAnvil(t)
@@ -1015,7 +1060,8 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	harness := deployUnivocityKey(t, client, algES256, authorityPub)
 
-	rootLogID := mustHex(t, "606162636465666768696a6b6c6d6e6f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "707172737475767778797a7b7c7d7e7f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -1030,8 +1076,6 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  authorityPub,
 	}
 	idt0 := idTimestamp(1)
-	leafG0, err := g0.LeafCommitment(idt0)
-	require.NoError(t, err)
 
 	gTarget := PublishGrant{
 		LogId:      targetLogId32,
@@ -1043,8 +1087,6 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 		GrantData:  webauthnPub,
 	}
 	idt1 := idTimestamp(2)
-	leafGT, err := gTarget.LeafCommitment(idt1)
-	require.NoError(t, err)
 
 	objects := newMemObjectClient()
 
@@ -1065,11 +1107,11 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// Authority log: operator-root-signed seals published directly.
 	authority := newFixtureLog(t, objects, rootLogID, authorityRoot)
-	authority.addLeaves(leafG0)
+	authority.addGrant(g0, idt0)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "bootstrap root log (ES256 direct)")
 
-	authoritySize := authority.addLeaves(leafGT)
+	authoritySize := authority.addGrant(gTarget, idt1)
 	authority.commitAndSeal()
 	publishSealed(authority, noInclusion, idt0, g0, "extend authority with target grant")
 
@@ -1090,7 +1132,7 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	// The sealed object must round-trip the assertion material: the lift is
 	// what puts algData on the wire.
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	cp, err := massifs.GetCheckpoint(ctx, target.reader(), 0)
 	require.NoError(t, err)
@@ -1117,7 +1159,7 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	require.Equal(t, sealedState.Accumulator, state.Accumulator)
 
 	// Extend and publish the next seal under the same standing delegation.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	sealedState, _ = publishSealed(target, grantInclusion, idt1, gTarget,
 		"webauthn-delegated extend target checkpoint")

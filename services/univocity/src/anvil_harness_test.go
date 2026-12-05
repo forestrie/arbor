@@ -13,7 +13,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -44,11 +43,16 @@ import (
 	mlcose "github.com/forestrie/go-merklelog/massifs/cose"
 	massifstorage "github.com/forestrie/go-merklelog/massifs/storage"
 	"github.com/forestrie/go-merklelog/mmr"
+	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 )
 
-// anvilRelease is the univocity release Lane A deploys.
-const anvilRelease = "v0.3.0"
+// anvilRelease is the univocity release the harness deploys: v0.6.0, the
+// first that verifies MMR profile -01 leaves (protocol ADR-0072, FOR-754).
+// The harness writes -01 leaves, as ranger and go-merklelog now do, and no
+// -00 release (v0.5.0 or earlier) verifies them. No test here exercises -00
+// behaviour on purpose, so none keeps a -00 release.
+const anvilRelease = "v0.6.0"
 
 const (
 	anvilKey0Hex   = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -122,23 +126,21 @@ func (m avGetter) Get(_ context.Context, key string) ([]byte, error) {
 }
 
 // putPublishedGrant stores a create grant for subject, owned by r, in the
-// publisher's layout: a COSE Sign1 whose payload is sha256 of the embedded
-// grant, with the sequenced idtimestamp in the unprotected header.
-func (m *avObjects) putPublishedGrant(t *testing.T, r, subject logid.UUID, flags uint64, idts uint64, grantData []byte) {
+// publisher's layout: a COSE Sign1 whose payload is the inner hash of the
+// grant fields embedded at -65538 (protocol ADR-0072 D3). The sequenced
+// idtimestamp is not in the statement; -01 carries it in the receipt.
+func (m *avObjects) putPublishedGrant(t *testing.T, r, subject logid.UUID, flags uint64, grantData []byte) {
 	t.Helper()
 	logWire, ownerWire := subject.ToPaddedWire32(), r.ToPaddedWire32()
 	flagBytes := binary.BigEndian.AppendUint64(nil, flags)
-	embedded, err := cbor.Marshal(map[int64]any{
+	embedded, err := canonicalCBOR.Marshal(map[int64]any{
 		1: logWire[:], 2: ownerWire[:], 3: flagBytes, 4: uint64(1000), 5: uint64(0), 6: grantData,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(embedded)
+	digest := grant.InnerHash(logWire[:], flagBytes, 1000, 0, ownerWire[:], grantData)
 	unprotected := map[int64]any{-65538: embedded}
-	if idts != 0 {
-		unprotected[-65537] = binary.BigEndian.AppendUint64(nil, idts)
-	}
 	body, err := cbor.Marshal(cbor.Tag{Number: 18, Content: []any{
 		[]byte{0xa1, 0x01, 0x26}, unprotected, digest[:], make([]byte, 64)}})
 	if err != nil {
@@ -193,14 +195,38 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// addEntry appends and indexes one entry as the ranger committer does.
+// addEntry appends and indexes one entry as the ranger committer does: the
+// leaf commits ts-leaf-data 0x01 || idtimestamp, the content hash as the
+// entry-digest, and the index it lands at (draft -01 section 4.3).
 func (l *avLog) addEntry(idts uint64, content [32]byte) {
-	var be [8]byte
-	binary.BigEndian.PutUint64(be[:], idts)
-	leaf := sha256.Sum256(append(be[:], content[:]...))
-	_, err := l.mc.AddIndexedEntry(leaf[:])
+	_, err := l.mc.AddIndexedEntry(massifs.NewTsLeafData(idts), content[:])
 	must(l.t, err)
 	must(l.t, l.mc.IndexLeaf(idts, content[:]))
+}
+
+// peakReceipts composes the peak receipts a sealed checkpoint carries, as the
+// sealer does (ADR-0072 D9, V37): SignPeakReceipts over the accumulator, then
+// each peak's empty-path proof, with a lone leaf peak's ts-leaf-data from the
+// head massif's leaf table.
+func (l *avLog) peakReceipts(size uint64, accumulator [][]byte) [][]byte {
+	l.t.Helper()
+	receipts, err := massifs.SignPeakReceipts(l.sealer.signer, []byte("univocity-anvil-test-key"), accumulator)
+	must(l.t, err)
+	positions := mmr.Peaks(size - 1)
+	for i, encoded := range receipts {
+		r, err := massifs.DecodeInclusionReceipt(encoded)
+		must(l.t, err)
+		proof := massifs.MMRiverInclusionProof{Index: positions[i], InclusionPath: [][]byte{}}
+		if mmr.IndexHeight(positions[i]) == 0 {
+			idtimestamp, err := l.mc.LeafIDTimestamp(positions[i])
+			must(l.t, err)
+			proof.TsLeafData = massifs.NewTsLeafData(idtimestamp)
+		}
+		r.Proofs = []massifs.MMRiverInclusionProof{proof}
+		receipts[i], err = massifs.EncodeInclusionReceipt(r)
+		must(l.t, err)
+	}
+	return receipts
 }
 
 func (l *avLog) commitAndSeal() {
@@ -211,7 +237,7 @@ func (l *avLog) commitAndSeal() {
 	must(l.t, err)
 	proof, err := massifs.BuildConsistencyProof(&l.mc, l.sealedSize, size)
 	must(l.t, err)
-	opts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts([]byte("univocity-anvil-test-key"))}
+	opts := []massifs.CheckpointSignOption{massifs.WithPeakReceipts(l.peakReceipts(size, peaks))}
 	if l.proof != nil {
 		raw, err := cbor.Marshal(l.proof)
 		must(l.t, err)
@@ -409,17 +435,24 @@ type avForest struct {
 }
 
 // newAvForest deploys the contract, stores R's self-grant and opens R's
-// authority log with the self-grant as its first entry.
-func newAvForest(t *testing.T, R logid.UUID) *avForest {
+// authority log with the self-grant as its first entry. R is the instance's
+// -01 root log id (plan-2611-13 decision V47): the mnemonic UUID of its
+// address, the address's first 16 bytes, as univocity's
+// scripts/es256_common.py mnemonic_uuid_from_address derives it. Its wire
+// form is those bytes left-padded with zeros, so the high half is zero
+// (protocol ADR-0076).
+func newAvForest(t *testing.T) *avForest {
 	t.Helper()
 	client, url := startAnvil(t)
 	rootKey, err := crypto.GenerateKey()
 	must(t, err)
 	rootAddr := crypto.PubkeyToAddress(rootKey.PublicKey).Bytes()
+	chain := deployAvUnivocity(t, client, rootAddr)
+	var R logid.UUID
+	copy(R[:], chain.contract[:logid.Size])
 	f := &avForest{t: t, client: client, rpcURL: url, objects: newAvObjects(),
-		delegate: newAvSealer(t), rootKey: rootKey, R: R,
-		chain: deployAvUnivocity(t, client, rootAddr)}
-	f.objects.putPublishedGrant(t, R, R, anvilGfCreate|anvilGfExtend|anvilGfAuthLog, 0, rootAddr)
+		delegate: newAvSealer(t), rootKey: rootKey, R: R, chain: chain}
+	f.objects.putPublishedGrant(t, R, R, anvilGfCreate|anvilGfExtend|anvilGfAuthLog, rootAddr)
 	f.authority = f.openLog(R, rootKey)
 	f.authority.addEntry(0, f.grantContent(R))
 	f.authority.commitAndSeal()
@@ -478,7 +511,7 @@ func (f *avForest) registerChild(id logid.UUID, childKey *ecdsa.PrivateKey) {
 func (f *avForest) grantChild(id logid.UUID, grantData []byte) {
 	f.t.Helper()
 	f.idts++
-	f.objects.putPublishedGrant(f.t, f.R, id, anvilGfCreate|anvilGfExtend|anvilGfAuthLog, f.idts, grantData)
+	f.objects.putPublishedGrant(f.t, f.R, id, anvilGfCreate|anvilGfExtend|anvilGfAuthLog, grantData)
 	f.authority.addEntry(f.idts, f.grantContent(id))
 	f.authority.commitAndSeal()
 	f.publish(f.R, f.authority, "root extend covering the grant for "+id.String())

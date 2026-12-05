@@ -18,7 +18,7 @@ import (
 // the assembly reads it back exactly as the publisher would in production.
 func storedGrantFor(
 	t *testing.T, objects *memObjectClient, r, subject logid.UUID,
-	class string, flags uint64, idts [8]byte, grantData []byte,
+	class string, flags uint64, grantData []byte,
 ) {
 	t.Helper()
 	flagBytes := make([]byte, 8)
@@ -26,14 +26,10 @@ func storedGrantFor(
 		flagBytes[i] = byte(flags)
 		flags >>= 8
 	}
-	var idtsArg []byte
-	if idts != ([8]byte{}) {
-		idtsArg = idts[:]
-	}
 	body := encodeStoredGrant(t, storedGrantOpts{
 		logID: subject, ownerLogID: r, flags: flagBytes,
 		maxHeight: 1000, minGrowth: 0, grantData: grantData,
-		idts: idtsArg, tag18: true,
+		tag18: true,
 	})
 	objects.objects[grantKeyForTest(r, subject, class)] = body
 }
@@ -60,7 +56,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	root.key.PublicKey.Y.FillBytes(rootPub[32:])
 	harness := deployUnivocityKey(t, client, algES256, rootPub)
 
-	rootUUID := testLogID(t, "60616263-6465-4667-a869-6a6b6c6d6e6f")
+	rootUUID := harness.rootLogID()
 	targetUUID := testLogID(t, "70717273-7475-4677-a879-7a7b7c7d7e7f")
 	rootLogID := rootUUID[:]
 	targetLogID := targetUUID[:]
@@ -76,9 +72,9 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	// forest-dev-5); the data-log grant under idt1.
 	idt1 := idTimestamp(2)
 	storedGrantFor(t, objects, rootUUID, rootUUID, "auth-log",
-		gfCreate|gfExtend|gfAuthLog, [8]byte{}, rootPub)
+		gfCreate|gfExtend|gfAuthLog, rootPub)
 	storedGrantFor(t, objects, rootUUID, targetUUID, "data-log",
-		gfCreate|gfExtend|gfDataLog, [8]byte{}, rootPub)
+		gfCreate|gfExtend|gfDataLog, rootPub)
 
 	rootGrant, err := ReadStoredGrant(ctx, grants, rootUUID, rootUUID)
 	require.NoError(t, err)
@@ -152,7 +148,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	}
 
 	// Owner not anchored: assembling against a zero owner state must refuse.
-	firstSize := target.addLeaves(dataLeaves[:3]...)
+	firstSize := target.addDigests(dataLeaves[:3]...)
 	target.commitAndSeal()
 	_, _, err = AssemblePublish(ctx, grants, leaves, rootUUID, targetUUID,
 		target.reader(), 0, authority.reader(), zeroState, zeroState)
@@ -177,7 +173,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	require.ErrorIs(t, err, ErrAlreadyAnchored)
 
 	// Delegated extend.
-	extendSize := target.addLeaves(dataLeaves[3:]...)
+	extendSize := target.addDigests(dataLeaves[3:]...)
 	target.commitAndSeal()
 	calldata, sealed, err = AssemblePublish(ctx, grants, leaves, rootUUID, targetUUID,
 		target.reader(), 0, authority.reader(), targetState, rootState)

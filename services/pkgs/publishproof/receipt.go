@@ -164,10 +164,19 @@ func EncodeChainReceipt(headCheckpoint []byte, chain []ConsistencyProof) ([]byte
 // the go-merklelog verifier both reject such a chain, so it is rejected here
 // rather than encoded into a receipt nothing will accept; the errors match
 // massifs.ErrProofChainNotContiguous and massifs.ErrConsistencyProofCheck /
-// mmr.ErrSizesNotIncreasing.
+// mmr.ErrSizesNotIncreasing. Every size must also be a complete mmr size
+// (draft -01 section 5.1), else the error wraps mmr.ErrIncompleteTreeSize.
 func CheckProofChainContiguous(chain []ConsistencyProof) error {
 	if len(chain) == 0 {
 		return massifs.ErrProofChainEmpty
+	}
+	for i, p := range chain {
+		if err := requireCompleteSize(p.TreeSize1); err != nil {
+			return fmt.Errorf("proof %d tree-size-1: %w", i, err)
+		}
+		if err := requireCompleteSize(p.TreeSize2); err != nil {
+			return fmt.Errorf("proof %d tree-size-2: %w", i, err)
+		}
 	}
 	for i := 1; i < len(chain); i++ {
 		if chain[i].TreeSize1 != chain[i-1].TreeSize2 {
@@ -188,9 +197,11 @@ func CheckProofChainContiguous(chain []ConsistencyProof) error {
 
 // canonicalReceiptCBOR matches the encoding go-merklelog writes checkpoint
 // material with, so a re-encoded unprotected value is byte-identical to the
-// one the sealer wrote.
+// one the sealer wrote: core deterministic, map keys in bytewise order (RFC
+// 8949 section 4.2.1; ADR-0072 D6, FOR-576), not the length-first order of
+// RFC 7049 that cbor.CanonicalEncOptions gives.
 var canonicalReceiptCBOR = func() cbor.EncMode {
-	em, err := cbor.CanonicalEncOptions().EncMode()
+	em, err := cbor.EncOptions{Sort: cbor.SortCoreDeterministic}.EncMode()
 	if err != nil {
 		panic(fmt.Sprintf("publishproof: canonical cbor mode: %v", err))
 	}

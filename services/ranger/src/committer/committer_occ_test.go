@@ -69,10 +69,10 @@ func TestMassifAppendRequiresUnchangedObject(t *testing.T) {
 	storeB, mcB := openAppend()
 	leafA := sha256.Sum256([]byte("writer A"))
 	leafB := sha256.Sum256([]byte("writer B"))
-	if _, err := mcA.AddIndexedEntry(leafA[:]); err != nil {
+	if _, err := mcA.AddIndexedEntry(tsLeafData(1), leafA[:]); err != nil {
 		t.Fatalf("A AddIndexedEntry: %v", err)
 	}
-	if _, err := mcB.AddIndexedEntry(leafB[:]); err != nil {
+	if _, err := mcB.AddIndexedEntry(tsLeafData(1), leafB[:]); err != nil {
 		t.Fatalf("B AddIndexedEntry: %v", err)
 	}
 

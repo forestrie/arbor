@@ -52,7 +52,7 @@ func assembleCapturedBootstrap(t *testing.T, client *ethclient.Client, wireFlags
 	root.key.PublicKey.Y.FillBytes(rootPub[32:])
 	harness := deployUnivocityKey(t, client, algES256, rootPub)
 
-	rootUUID := testLogID(t, "60616263-6465-4667-a869-6a6b6c6d6e6f")
+	rootUUID := harness.rootLogID()
 	rootLogID := rootUUID[:]
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 

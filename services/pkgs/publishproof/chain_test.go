@@ -45,7 +45,8 @@ func sealedMultiMassifLog(t *testing.T, logID []byte, sealer *fixtureSealer, num
 		proof, err := massifs.BuildConsistencyProof(&mc, prev, size)
 		require.NoError(t, err)
 		data, err := massifs.SignCheckpointReceipt(
-			sealer.coseSigner, proof, peaks, massifs.WithPeakReceipts([]byte("k")))
+			sealer.coseSigner, proof, peaks,
+			massifs.WithPeakReceipts(testPeakReceipts(t, sealer.coseSigner, &mc, size, peaks)))
 		require.NoError(t, err)
 		require.NoError(t, store.Put(ctx, mc.Start.MassifIndex, massifstorage.ObjectCheckpoint, data, false))
 		sealed = append(sealed, size)
@@ -61,15 +62,18 @@ func sealedMultiMassifLog(t *testing.T, logID []byte, sealer *fixtureSealer, num
 
 	var n uint64
 	for len(sealed) < numMassifs {
-		var leaf [32]byte
-		binary.BigEndian.PutUint64(leaf[:8], n)
+		var digest [32]byte
+		binary.BigEndian.PutUint64(digest[:8], n)
 		n++
-		_, err := mc.AddIndexedEntry(leaf[:])
+		// The leaf commits its index; the oracle's next leaf lands at its
+		// current size, as the massif's does.
+		leaf := leafAt(t, uint64(len(oracle.nodes)), n, digest)
+		_, err := mc.AddEntry(massifs.NewTsLeafData(n), n, nil, nil, nil, digest[:])
 		if errors.Is(err, massifs.ErrMassifFull) {
 			seal() // seal the now-full massif, then roll to the next
 			mc, err = massifs.GetAppendContext(ctx, store, 0, rolloverMassifHeight)
 			require.NoError(t, err)
-			_, err = mc.AddIndexedEntry(leaf[:])
+			_, err = mc.AddEntry(massifs.NewTsLeafData(n), n, nil, nil, nil, digest[:])
 		}
 		require.NoError(t, err)
 		appendOracle(leaf[:])
@@ -171,9 +175,10 @@ func TestBuildEmbeddedProofChainReBaseFirstAnchorAfterReseal(t *testing.T) {
 	oracle := &memMMR{}
 	oh := sha256.New()
 	add := func(n uint64) {
-		var leaf [32]byte
-		binary.BigEndian.PutUint64(leaf[:8], n)
-		_, err := mc.AddIndexedEntry(leaf[:])
+		var digest [32]byte
+		binary.BigEndian.PutUint64(digest[:8], n)
+		leaf := leafAt(t, uint64(len(oracle.nodes)), n+1, digest)
+		_, err := mc.AddEntry(massifs.NewTsLeafData(n+1), n+1, nil, nil, nil, digest[:])
 		require.NoError(t, err)
 		_, err = mmr.AddHashedLeaf(oracle, oh, leaf[:])
 		require.NoError(t, err)
@@ -190,7 +195,8 @@ func TestBuildEmbeddedProofChainReBaseFirstAnchorAfterReseal(t *testing.T) {
 		proof, err := massifs.BuildConsistencyProof(&mc, prev, size)
 		require.NoError(t, err)
 		data, err := massifs.SignCheckpointReceipt(
-			sealer.coseSigner, proof, peaks, massifs.WithPeakReceipts([]byte("k")))
+			sealer.coseSigner, proof, peaks,
+			massifs.WithPeakReceipts(testPeakReceipts(t, sealer.coseSigner, &mc, size, peaks)))
 		require.NoError(t, err)
 		require.NoError(t, store.Put(ctx, mc.Start.MassifIndex, massifstorage.ObjectCheckpoint, data, false))
 		prev = size

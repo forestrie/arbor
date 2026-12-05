@@ -17,9 +17,16 @@ type NodeGetter interface {
 // accumulator of MMR(fromSize) to the accumulator of MMR(toSize), per the
 // draft consistent_roots algorithm the contract implements. fromSize 0 means
 // the log has no on-chain state yet: no paths, the full target accumulator as
-// rightPeaks. Both sizes must be complete mmr sizes; toSize is typically a
+// rightPeaks. Both sizes must be complete mmr sizes (draft -01 section 5.1),
+// else the error wraps mmr.ErrIncompleteTreeSize; toSize is typically a
 // sealed checkpoint's mmrSize.
 func BuildConsistencyProof(store NodeGetter, fromSize, toSize uint64) (ConsistencyProof, error) {
+	if err := requireCompleteSize(toSize); err != nil {
+		return ConsistencyProof{}, err
+	}
+	if err := requireCompleteSize(fromSize); err != nil {
+		return ConsistencyProof{}, err
+	}
 	if toSize <= fromSize {
 		return ConsistencyProof{}, fmt.Errorf("toSize %d must be greater than fromSize %d", toSize, fromSize)
 	}
@@ -103,4 +110,15 @@ func toBytes32Slice(in [][]byte) [][32]byte {
 
 func equalBytes32(a, b []byte) bool {
 	return len(a) == 32 && len(b) == 32 && [32]byte(a) == [32]byte(b)
+}
+
+// requireCompleteSize refuses a size that is not the node count of any MMR
+// (draft -01 section 5.1: proofs are made and checked against complete
+// sizes). Size 0 is the empty log, the origin of a first publish. The error
+// wraps mmr.ErrIncompleteTreeSize.
+func requireCompleteSize(size uint64) error {
+	if mmr.MMRSizeForLeafCount(mmr.PeaksBitmap(size)) != size {
+		return fmt.Errorf("%w: %d", mmr.ErrIncompleteTreeSize, size)
+	}
+	return nil
 }

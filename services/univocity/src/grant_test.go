@@ -115,10 +115,6 @@ func signSign1KS256(t *testing.T, priv *ecdsa.PrivateKey, protected, payloadDige
 	return out
 }
 
-// headerIdtimestampZero is the unprotected -65537 label canopy fills with a
-// zero placeholder. Univocity neither reads nor writes it.
-const headerIdtimestampZero = -65537
-
 func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []byte {
 	t.Helper()
 	logWire := g.LogID.ToPaddedWire32()
@@ -131,16 +127,18 @@ func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []b
 		grantKeyMinGrowth:  g.MinGrowth,
 		grantKeyGrantData:  g.GrantData,
 	}
-	embedded, err := cbor.Marshal(inner)
+	embedded, err := canonicalCBOR.Marshal(inner)
 	if err != nil {
 		t.Fatalf("encode grant: %v", err)
 	}
 	protected := protectedES256(t)
-	digest := sha256.Sum256(embedded)
+	digest, err := g.innerHash()
+	if err != nil {
+		t.Fatalf("grant inner hash: %v", err)
+	}
 	sig := signSign1(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
-		headerForestrieGrant:  embedded,
-		headerIdtimestampZero: make([]byte, 8),
+		headerForestrieGrant: embedded,
 	}
 	cose := []interface{}{protected, unprot, digest[:], sig}
 	out, err := cbor.Marshal(cose)
@@ -162,16 +160,18 @@ func buildGrantStatementKS256(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant
 		grantKeyMinGrowth:  g.MinGrowth,
 		grantKeyGrantData:  g.GrantData,
 	}
-	embedded, err := cbor.Marshal(inner)
+	embedded, err := canonicalCBOR.Marshal(inner)
 	if err != nil {
 		t.Fatalf("encode grant: %v", err)
 	}
 	protected := protectedKS256(t)
-	digest := sha256.Sum256(embedded)
+	digest, err := g.innerHash()
+	if err != nil {
+		t.Fatalf("grant inner hash: %v", err)
+	}
 	sig := signSign1KS256(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
-		headerForestrieGrant:  embedded,
-		headerIdtimestampZero: make([]byte, 8),
+		headerForestrieGrant: embedded,
 	}
 	cose := []interface{}{protected, unprot, digest[:], sig}
 	out, err := cbor.Marshal(cose)
@@ -750,9 +750,10 @@ func TestHandlePostGrantAndAuthorize_HTTP(t *testing.T) {
 // grant_vectors.json and grant_vectors_negative.json under testdata/ are
 // forestrie/protocol's conformance vectors for the keys 0-6 grant wire
 // format (see testdata/SOURCE for provenance). Their expected_cbor_hex /
-// cbor_hex is the go-univocity "response form" (key 0 idtimestamp present);
-// decodeGrantPayload decodes only the embedded grant body (keys 1-6) and
-// ignores an unused key 0, so the same bytes exercise both decoders.
+// cbor_hex is the go-univocity "response form" (key 0 idtimestamp present).
+// The strict decoder refuses any map that does not hold exactly keys 1-6, so
+// the tests strip key 0 first (withoutIdtimestampKey) and the embedded grant
+// body (keys 1-6) is what both decoders read.
 
 type protocolGrantVector struct {
 	Description     string `json:"description"`
@@ -802,6 +803,23 @@ func leftPadBytes(b []byte, n int) []byte {
 	return out
 }
 
+// withoutIdtimestampKey drops key 0 from a grant vector. The vectors carry
+// the response format's idtimestamp, which spec section 2.1 keeps out of the
+// signed payload, and the strict decoder takes exactly keys 1 to 6.
+func withoutIdtimestampKey(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var m map[uint64]any
+	if err := cbor.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, 0)
+	out, err := canonicalCBOR.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // TestDecodeGrantPayload_ProtocolVectors decodes the protocol positive
 // vectors (keys 0-6) and checks every field.
 func TestDecodeGrantPayload_ProtocolVectors(t *testing.T) {
@@ -812,7 +830,7 @@ func TestDecodeGrantPayload_ProtocolVectors(t *testing.T) {
 	}
 	for _, v := range vectors {
 		t.Run(v.Description, func(t *testing.T) {
-			g, err := decodeGrantPayload(mustHexBytes(t, v.ExpectedCBORHex))
+			g, err := decodeGrantPayload(withoutIdtimestampKey(t, mustHexBytes(t, v.ExpectedCBORHex)))
 			if err != nil {
 				t.Fatalf("decodeGrantPayload: %v", err)
 			}
@@ -864,5 +882,196 @@ func TestDecodeGrantPayload_RejectsObsoleteKeys(t *testing.T) {
 				t.Errorf("want errors.Is(err, ErrGrantObsoleteKey), got %v", err)
 			}
 		})
+	}
+}
+
+// TestDecodeGrantPayload_LogIDHighHalf checks the grant log-id rule of
+// protocol ADR-0076: keys 1 and 2 carry the UUID in the low 16 bytes of
+// their 32-byte wire form, and a non-zero byte in the high 16 is refused
+// (grant_payload_mismatch) rather than dropped. Key 1 beginning d2 84 is
+// the case the rule exists for: its inner-hash pre-image would begin as a
+// statement's data-hash input does.
+func TestDecodeGrantPayload_LogIDHighHalf(t *testing.T) {
+	uuidWire := func(first byte) []byte {
+		w := make([]byte, 32)
+		for i := 16; i < 32; i++ {
+			w[i] = byte(i)
+		}
+		w[16] = first
+		return w
+	}
+	withByte := func(w []byte, i int, b byte) []byte {
+		out := append([]byte{}, w...)
+		out[i] = b
+		return out
+	}
+	d284 := withByte(withByte(uuidWire(0x10), 0, 0xd2), 1, 0x84)
+	uuid := uuidWire(0x10)
+
+	cases := []struct {
+		name   string
+		key1   []byte
+		key2   []byte
+		refuse bool
+	}{
+		{"key 1 high byte 01", withByte(uuid, 0, 0x01), uuid, true},
+		{"key 2 high byte 01", uuid, withByte(uuid, 0, 0x01), true},
+		{"key 1 beginning d2 84", d284, uuid, true},
+		{"key 1 byte 15 set", withByte(uuid, 15, 0x01), uuid, true},
+		{"key 2 byte 15 set", uuid, withByte(uuid, 15, 0x01), true},
+		{"a UUID", uuid, uuid, false},
+		{"a UUID beginning ff", uuidWire(0xff), uuidWire(0xff), false},
+		{"all zero", make([]byte, 32), make([]byte, 32), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			payload, err := canonicalCBOR.Marshal(map[int64]any{
+				grantKeyLogID:      c.key1,
+				grantKeyOwnerLogID: c.key2,
+				grantKeyFlags:      make([]byte, 8),
+				grantKeyMaxHeight:  uint64(1000),
+				grantKeyMinGrowth:  uint64(0),
+				grantKeyGrantData:  make([]byte, 64),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := decodeGrantPayload(payload)
+			if c.refuse {
+				if !errors.Is(err, ErrGrantLogIDNotCanonical) {
+					t.Fatalf("want errors.Is(err, ErrGrantLogIDNotCanonical), got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeGrantPayload: %v", err)
+			}
+			if want := logid.FromPaddedWire32(c.key1); g.LogID != want {
+				t.Errorf("LogID = %s, want %s", g.LogID, want)
+			}
+			if want := logid.FromPaddedWire32(c.key2); g.OwnerLogID != want {
+				t.Errorf("OwnerLogID = %s, want %s", g.OwnerLogID, want)
+			}
+		})
+	}
+}
+
+// --- protocol -01 grant rows (ADR-0072 D3, ADR-0076) ---
+//
+// The -01 vector file is forestrie/protocol's vectors/fixtures/
+// mmr-profile-01.json, shared with publishproof's tests (see
+// services/pkgs/publishproof/testdata/SOURCE.mmr-profile-01). Its grant rows
+// are signed by canopy's reference generator: each grant's COSE payload is
+// the inner hash of its -65538 fields, which is also its entry-digest.
+
+type mmrProfile01GrantRow struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Hex    string `json:"transparent_statement_hex"`
+	Expect struct {
+		EntryDigest string `json:"entry_digest_hex"`
+	} `json:"expect"`
+}
+
+// The verdict decodeTransparentStatement gives each -01 grant row. A row the
+// decoder does not judge says why, and is skipped so it stays visible.
+var mmrProfile01GrantVerdicts = map[string]struct {
+	accept bool
+	logID  bool // refused as ErrGrantLogIDNotCanonical
+	// decodes, but the owner's signature does not verify
+	sigInvalid bool
+	skip       string // not this decoder's verdict
+}{
+	"accept/grant-one-receipt":                    {accept: true},
+	"accept/grant-owner-signature-high-s":         {accept: true},
+	"accept/grant-log-id-uuid-first-byte-ff":      {accept: true},
+	"reject/grant-fields-substituted":             {},
+	"reject/grant-payload-not-inner-hash":         {},
+	"reject/grant-flags-9-bytes":                  {},
+	"reject/grant-65538-absent":                   {},
+	"reject/grant-65538-not-a-byte-string":        {},
+	"reject/grant-65538-array-of-integers":        {},
+	"reject/grant-65538-deeply-nested":            {},
+	"reject/grant-log-id-high-byte-01":            {logID: true},
+	"reject/grant-owner-log-id-high-byte-01":      {logID: true},
+	"reject/grant-log-id-last-high-byte-01":       {logID: true},
+	"reject/grant-owner-log-id-last-high-byte-01": {logID: true},
+	"reject/grant-colliding-with-a-statement":     {logID: true},
+	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
+	"reject/grant-owner-signature":                {sigInvalid: true},
+	"reject/grant-owner-log-id-31-bytes":          {},
+	"reject/grant-flags-7-bytes":                  {},
+	"reject/grant-65538-keys-out-of-order":        {},
+}
+
+// TestDecodeTransparentStatement_MMRProfile01Vectors decodes the protocol's
+// -01 grant rows: a grant decodes only when its signed payload is the inner
+// hash of its fields, and that payload is the row's entry-digest.
+func TestDecodeTransparentStatement_MMRProfile01Vectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "pkgs", "publishproof", "testdata", "mmr-profile-01.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Keys struct {
+			GrantOwner struct {
+				X string `json:"public_x_hex"`
+				Y string `json:"public_y_hex"`
+			} `json:"grant_owner"`
+		} `json:"keys"`
+		Rows []mmrProfile01GrantRow `json:"transparent_statements"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	ownerKey := append(mustHexBytes(t, doc.Keys.GrantOwner.X), mustHexBytes(t, doc.Keys.GrantOwner.Y)...)
+	n := 0
+	for _, row := range doc.Rows {
+		if row.Kind != "grant" {
+			continue
+		}
+		n++
+		t.Run(row.Name, func(t *testing.T) {
+			verdict, ok := mmrProfile01GrantVerdicts[row.Name]
+			if !ok {
+				t.Fatalf("grant row %q has no verdict here", row.Name)
+			}
+			if verdict.skip != "" {
+				t.Skip(verdict.skip)
+			}
+			ts, err := decodeTransparentStatement(mustHexBytes(t, row.Hex))
+			if verdict.sigInvalid {
+				if err != nil {
+					t.Fatalf("decodeTransparentStatement: %v", err)
+				}
+				err = verifyGrantEnvelope(context.Background(), ts.cose, coseAlgES256, ownerKey, nil)
+				if !errors.Is(err, ErrGrantSignatureInvalid) {
+					t.Fatalf("want errors.Is(err, ErrGrantSignatureInvalid), got %v", err)
+				}
+				return
+			}
+			if !verdict.accept {
+				if err == nil {
+					t.Fatal("decodeTransparentStatement: want error, got nil")
+				}
+				if verdict.logID && !errors.Is(err, ErrGrantLogIDNotCanonical) {
+					t.Fatalf("want errors.Is(err, ErrGrantLogIDNotCanonical), got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeTransparentStatement: %v", err)
+			}
+			if got := hex.EncodeToString(ts.cose.payload); got != row.Expect.EntryDigest {
+				t.Fatalf("payload %s, want the entry-digest %s", got, row.Expect.EntryDigest)
+			}
+			if err := verifyGrantEnvelope(context.Background(), ts.cose, coseAlgES256, ownerKey, nil); err != nil {
+				t.Fatalf("verifyGrantEnvelope: %v", err)
+			}
+		})
+	}
+	if n == 0 {
+		t.Fatal("no grant rows in the -01 vectors")
 	}
 }

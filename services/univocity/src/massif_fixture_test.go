@@ -1,8 +1,6 @@
 package univocity
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
 	"io"
 	"log/slog"
 	"testing"
@@ -56,10 +54,7 @@ func (l *memLogs) appendLeaf(log logid.UUID, contentHash [32]byte) uint64 {
 	}
 	l.nextIDT[log] += 1000
 	idts := l.nextIDT[log]
-	var idtsBe [8]byte
-	binary.BigEndian.PutUint64(idtsBe[:], idts)
-	leaf := sha256.Sum256(append(idtsBe[:], contentHash[:]...))
-	if _, err := mc.AddIndexedEntry(leaf[:]); err != nil {
+	if _, err := mc.AddIndexedEntry(massifs.NewTsLeafData(idts), contentHash[:]); err != nil {
 		l.t.Fatalf("add leaf: %v", err)
 	}
 	if err := mc.IndexLeaf(idts, contentHash[:]); err != nil {

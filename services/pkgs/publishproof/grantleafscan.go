@@ -2,7 +2,6 @@ package publishproof
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,14 +23,17 @@ type GrantLeaf struct {
 	// IDTimestampBe is the idtimestamp the leaf was sequenced under, read from
 	// the owner massif's leaf table.
 	IDTimestampBe [8]byte
-	// Leaf is sha256(IDTimestampBe || contentHash).
+	// Leaf is the leaf value stored at MMRIndex: mmr.LeafValue over the
+	// ts-leaf-data 0x01 || IDTimestampBe and the grant's entry-digest.
 	Leaf [32]byte
 }
 
 // StoredGrantContentHash decodes a stored grant transparent statement (the raw
 // COSE bytes the public grant store holds) and returns the grant's content
-// hash, the value ranger commits under the grant's idtimestamp. It does not
-// need the idtimestamp header, which may be absent or still zero.
+// hash, its entry-digest (ADR-0072 D3): the value ranger commits under the
+// grant's idtimestamp and canopy enqueues. The idtimestamp is not a header
+// in -01 (label -65537 is retired; the receipt's ts-leaf-data carries it),
+// and this function needs none.
 func StoredGrantContentHash(raw []byte) ([32]byte, error) {
 	sg, err := decodeStoredGrant(clampObject(raw), requestAuthLog)
 	if err != nil {
@@ -42,9 +44,11 @@ func StoredGrantContentHash(raw []byte) ([32]byte, error) {
 
 // ScanGrantLeaf finds a create grant's leaf in its owner log when the grant's
 // idtimestamp is not known. It examines owner leaves with global leaf index in
-// [fromLeaf, leaves present now) and returns the first whose node equals
-// sha256(idtimestamp || contentHash), reading each idtimestamp from the
-// massif's leaf table.
+// [fromLeaf, leaves present now) and returns the first whose node equals the
+// leaf value the grant would have there: mmr.LeafValue at the node's index,
+// from ts-leaf-data 0x01 || idtimestamp, read from the massif's leaf table,
+// and the grant's entry-digest (contentHash). The leaf commits the index it
+// is stored at, so each leaf is rebuilt at its own node index (ADR-0072 D1).
 //
 // On a match it returns (leaf, true, next, nil) where next is the leaf index
 // after the match. When nothing matches it returns (zero, false, next, nil)
@@ -119,9 +123,13 @@ func scanMassif(
 	for ; ordinal < count; ordinal++ {
 		var idts [8]byte
 		binary.BigEndian.PutUint64(idts[:], urkle.LeafKey(leafTable, uint32(ordinal)))
-		leaf := sha256.Sum256(append(idts[:], contentHash[:]...))
 
 		nodeIndex := urkle.LeafOrdinalToMMRIndex(mc.Start.FirstIndex, ordinal)
+		value, err := mmr.LeafValue(nodeIndex, massifs.NewTsLeafData(binary.BigEndian.Uint64(idts[:])), contentHash[:])
+		if err != nil {
+			return GrantLeaf{}, false, 0, fmt.Errorf("grant leaf value at node %d: %w", nodeIndex, err)
+		}
+		leaf := [32]byte(value)
 		node, err := mc.Get(nodeIndex)
 		if err != nil {
 			return GrantLeaf{}, false, 0, fmt.Errorf("read owner log leaf %d (node %d): %w", massifFirstLeaf+ordinal, nodeIndex, err)
