@@ -256,8 +256,9 @@ func TestCheckpointReceiptDecodesToPublishableCalldata(t *testing.T) {
 	signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
 	harness := deployUnivocity(t, client, signerAddr)
 
-	rootLogID := mustHex(t, "000102030405060708090a0b0c0d0e0f")
-	rootLogId32 := bytes32FromLow(t, "000102030405060708090a0b0c0d0e0f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
+	rootLogId32 := rootUUID.ToContractBytes32()
 	g0 := PublishGrant{
 		LogId:      rootLogId32,
 		Grant:      new(big.Int).SetUint64(gfCreate | gfExtend | gfAuthLog),
@@ -277,10 +278,11 @@ func TestCheckpointReceiptDecodesToPublishableCalldata(t *testing.T) {
 
 	proof, sealed, err := BuildCheckpointProof(ctx, authority.reader(), 0, 0)
 	require.NoError(t, err)
-	signature := signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator)
+	header := receiptHeaderKS256(t, sealed.MMRSize)
+	signature := signReceiptKS256(t, signerKey, header, sealed.Accumulator)
 
 	// Encode the checkpoint object, then decode it as the publisher would.
-	receiptBytes, err := EncodeCheckpointReceipt(protectedKS256, proof, signature)
+	receiptBytes, err := EncodeCheckpointReceipt(header, proof, signature)
 	require.NoError(t, err)
 	receipt, err := DecodeCheckpointReceipt(receiptBytes)
 	require.NoError(t, err)

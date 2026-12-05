@@ -36,7 +36,7 @@ import (
 // objects to calldata.
 
 func TestKS256RootFirstCheckpointPublishes(t *testing.T) {
-	f := newKS256Forest(t, "80818283-8485-4687-a889-8a8b8c8d8e8f")
+	f := newKS256Forest(t)
 
 	f.publishFirst(f.rootUUID, f.authority, "first checkpoint of a KS256 forest root")
 	require.Equal(t, crypto.PubkeyToAddress(f.rootKey.PublicKey).Bytes(), f.rootKeyOf(f.rootUUID),
@@ -49,7 +49,7 @@ func TestKS256RootFirstCheckpointPublishes(t *testing.T) {
 // covers more than its self-grant, and must prove the self-grant at leaf 0
 // against the larger accumulator. The child publishes after it.
 func TestKS256RootFirstCheckpointCoversGrantsSequencedBeforeIt(t *testing.T) {
-	f := newKS256Forest(t, "d0d1d2d3-d4d5-46d7-a8d9-dadbdcdddedf")
+	f := newKS256Forest(t)
 
 	childKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestKS256RootFirstCheckpointCoversGrantsSequencedBeforeIt(t *testing.T) {
 }
 
 func TestKS256EOAChildFirstCheckpointPublishesWithGrantDataAsRootKey(t *testing.T) {
-	f := newKS256Forest(t, "90919293-9495-4697-a899-9a9b9c9d9e9f")
+	f := newKS256Forest(t)
 	f.publish(f.rootUUID, f.authority, "root bootstrap")
 
 	// C: a child whose root is its own KS256 address, not R's.
@@ -95,7 +95,7 @@ func TestKS256EOAChildFirstCheckpointPublishesWithGrantDataAsRootKey(t *testing.
 // message hash over the digest the contract passes it) is the signer's
 // concern, and the publisher relays the signature bytes untouched.
 func TestERC1271ChildFirstCheckpointPublishes(t *testing.T) {
-	f := newKS256Forest(t, "b0b1b2b3-b4b5-46b7-a8b9-babbbcbdbebf")
+	f := newKS256Forest(t)
 	f.publish(f.rootUUID, f.authority, "root bootstrap")
 
 	// S: a child whose root is a smart account. The account's owner signs,
@@ -115,11 +115,6 @@ func TestERC1271ChildFirstCheckpointPublishes(t *testing.T) {
 		"the ERC-1271 child's recorded rootKey must be the account's address")
 }
 
-// laneUnivocityRelease is the univocity release Lane A deploys for each run
-// (the lane's hydrated release manifest, univocity.ks256.releaseTag), so
-// these tests exercise the contract the lane runs.
-const laneUnivocityRelease = "v0.3.0"
-
 // ks256Forest is a forest on anvil whose root R is a KS256 address. Every
 // log in it is owned by R and sealed by one standing P-256 delegate.
 type ks256Forest struct {
@@ -138,10 +133,11 @@ type ks256Forest struct {
 }
 
 // newKS256Forest deploys a univocity instance bootstrapped to a fresh KS256
-// key R, stores R's auth-log self-grant (grantData = R's address) and opens
-// R's authority log with the self-grant as its first entry, sealed under a
-// delegation R signed.
-func newKS256Forest(t *testing.T, rootUUID string) *ks256Forest {
+// key, whose root log R takes the instance's -01 root log id
+// (chainHarness.rootLogID). It stores R's auth-log self-grant (grantData =
+// the key's address) and opens R's authority log with the self-grant as its
+// first entry, sealed under a delegation the key signed.
+func newKS256Forest(t *testing.T) *ks256Forest {
 	t.Helper()
 	client := startAnvil(t)
 	rootKey, err := crypto.GenerateKey()
@@ -149,16 +145,17 @@ func newKS256Forest(t *testing.T, rootUUID string) *ks256Forest {
 	rootAddr := crypto.PubkeyToAddress(rootKey.PublicKey)
 
 	objects := newMemObjectClient()
+	chain := deployUnivocityKey(t, client, algKS256, rootAddr.Bytes())
 	f := &ks256Forest{
 		t:        t,
 		client:   client,
-		chain:    deployUnivocityRelease(t, client, laneUnivocityRelease, algKS256, rootAddr.Bytes()),
+		chain:    chain,
 		objects:  objects,
 		grants:   mapGetter(objects.objects),
 		leaves:   NewGrantLeafIndex(),
 		delegate: newFixtureSealer(t),
 		rootKey:  rootKey,
-		rootUUID: testLogID(t, rootUUID),
+		rootUUID: chain.rootLogID(),
 	}
 
 	// The root self-grant carries the zero idtimestamp, the convention for a

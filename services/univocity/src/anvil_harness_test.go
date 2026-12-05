@@ -47,8 +47,12 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
-// anvilRelease is the univocity release Lane A deploys.
-const anvilRelease = "v0.3.0"
+// anvilRelease is the univocity release the harness deploys: v0.6.0, the
+// first that verifies MMR profile -01 leaves (protocol ADR-0072, FOR-754).
+// The harness writes -01 leaves, as ranger and go-merklelog now do, and no
+// -00 release (v0.5.0 or earlier) verifies them. No test here exercises -00
+// behaviour on purpose, so none keeps a -00 release.
+const anvilRelease = "v0.6.0"
 
 const (
 	anvilKey0Hex   = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -433,16 +437,23 @@ type avForest struct {
 }
 
 // newAvForest deploys the contract, stores R's self-grant and opens R's
-// authority log with the self-grant as its first entry.
-func newAvForest(t *testing.T, R logid.UUID) *avForest {
+// authority log with the self-grant as its first entry. R is the instance's
+// -01 root log id (plan-2611-13 decision V47): the mnemonic UUID of its
+// address, the address's first 16 bytes, as univocity's
+// scripts/es256_common.py mnemonic_uuid_from_address derives it. Its wire
+// form is those bytes left-padded with zeros, so the high half is zero
+// (protocol ADR-0076).
+func newAvForest(t *testing.T) *avForest {
 	t.Helper()
 	client, url := startAnvil(t)
 	rootKey, err := crypto.GenerateKey()
 	must(t, err)
 	rootAddr := crypto.PubkeyToAddress(rootKey.PublicKey).Bytes()
+	chain := deployAvUnivocity(t, client, rootAddr)
+	var R logid.UUID
+	copy(R[:], chain.contract[:logid.Size])
 	f := &avForest{t: t, client: client, rpcURL: url, objects: newAvObjects(),
-		delegate: newAvSealer(t), rootKey: rootKey, R: R,
-		chain: deployAvUnivocity(t, client, rootAddr)}
+		delegate: newAvSealer(t), rootKey: rootKey, R: R, chain: chain}
 	f.objects.putPublishedGrant(t, R, R, anvilGfCreate|anvilGfExtend|anvilGfAuthLog, 0, rootAddr)
 	f.authority = f.openLog(R, rootKey)
 	f.authority.addEntry(0, f.grantContent(R))

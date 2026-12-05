@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/forestrie/arbor/services/pkgs/delegationcert"
+	"github.com/forestrie/arbor/services/pkgs/logid"
 	"github.com/forestrie/arbor/services/pkgs/s3storage/merklelog"
 	"github.com/forestrie/go-merklelog/massifs"
 	mlcose "github.com/forestrie/go-merklelog/massifs/cose"
@@ -317,8 +318,27 @@ func deployUnivocity(t *testing.T, client *ethclient.Client, signer common.Addre
 	return deployUnivocityKey(t, client, algKS256, signer.Bytes())
 }
 
+// univocityRelease is the univocity release every anvil harness in this
+// package deploys: v0.6.0, the first that verifies MMR profile -01 leaves
+// (protocol ADR-0072, FOR-754). The fixtures write -01 leaves, as ranger and
+// go-merklelog now do, and no -00 release (v0.5.0 or earlier) verifies them.
+// No harness here tests -00 behaviour on purpose, so none keeps a -00
+// release.
+const univocityRelease = "v0.6.0"
+
 func deployUnivocityKey(t *testing.T, client *ethclient.Client, bootstrapAlg int64, bootstrapKey []byte) *chainHarness {
-	return deployUnivocityRelease(t, client, "v0.2.0", bootstrapAlg, bootstrapKey)
+	return deployUnivocityRelease(t, client, univocityRelease, bootstrapAlg, bootstrapKey)
+}
+
+// rootLogID is the instance's -01 root log id (plan-2611-13 decision V47):
+// the mnemonic UUID of its address, the address's first 16 bytes, as
+// univocity's scripts/es256_common.py mnemonic_uuid_from_address derives
+// it. Its 32-byte wire form is those bytes left-padded with zeros, so the
+// high half is zero (protocol ADR-0076).
+func (h *chainHarness) rootLogID() logid.UUID {
+	var id logid.UUID
+	copy(id[:], h.contract[:logid.Size])
+	return id
 }
 
 // deployUnivocityRelease deploys ImutableUnivocity from the release's deploy
@@ -425,6 +445,37 @@ func signReceiptKS256(t *testing.T, key *ecdsa.PrivateKey, protected []byte, fin
 	return sig
 }
 
+// receiptHeaderKS256 is a KS256 checkpoint receipt's protected header as the
+// -01 contract reads it: alg, vds 3 (the MMR profile, protocol ADR-0072 D7)
+// and the signed tree-size-2 (ADR-0066), its labels in bytewise order.
+func receiptHeaderKS256(t *testing.T, size2 uint64) []byte {
+	t.Helper()
+	em, err := cbor.CoreDetEncOptions().EncMode()
+	require.NoError(t, err)
+	raw, err := em.Marshal(map[int64]any{
+		1:                                algKS256,
+		395:                              massifs.VDSMMRProfile,
+		massifs.CheckpointLabelTreeSize2: size2,
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// ks256Receipt is the consistency receipt the KS256 log signer signs
+// directly, with no delegation, over sealed's accumulator.
+func ks256Receipt(
+	t *testing.T, key *ecdsa.PrivateKey, sealed SealedState, proof ConsistencyProof,
+) ConsistencyReceipt {
+	t.Helper()
+	header := receiptHeaderKS256(t, sealed.MMRSize)
+	return ConsistencyReceipt{
+		ProtectedHeader:   header,
+		Signature:         signReceiptKS256(t, key, header, sealed.Accumulator),
+		ConsistencyProofs: []ConsistencyProof{proof},
+		DelegationProof:   emptyDelegation(),
+	}
+}
+
 // --- the tracer bullet -------------------------------------------------------
 
 const (
@@ -442,6 +493,8 @@ var (
 	gcDataLog = new(big.Int).Lsh(big.NewInt(2), 224)
 )
 
+// protectedKS256 is the protected header {1: -65799} of a KS256 on-chain
+// delegation proof (delegationVerifier.sol).
 var protectedKS256 = []byte{0xa1, 0x01, 0x3a, 0x00, 0x01, 0x01, 0x06}
 
 func idTimestamp(n uint64) [8]byte {
@@ -473,7 +526,8 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 
 	harness := deployUnivocity(t, client, signerAddr)
 
-	rootLogID := mustHex(t, "000102030405060708090a0b0c0d0e0f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "101112131415161718191a1b1c1d1e1f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -514,12 +568,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), sealed.MMRSize)
 	calldata, err := EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -540,12 +589,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -578,12 +622,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, firstSize, sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		grantInclusion,
 		idt1,
 		gTarget,
@@ -605,12 +644,7 @@ func TestTracerBulletPublishFromR2Fixtures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, extendSize, sealed.MMRSize)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		grantInclusion,
 		idt1,
 		gTarget,
@@ -677,7 +711,8 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 
 	harness := deployUnivocity(t, client, signerAddr)
 
-	rootLogID := mustHex(t, "202122232425262728292a2b2c2d2e2f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "303132333435363738393a3b3c3d3e3f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -716,12 +751,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	proof, sealed, err := BuildCheckpointProof(ctx, authority.reader(), 0, 0)
 	require.NoError(t, err)
 	calldata, err := EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -735,12 +765,7 @@ func TestDelegatedPublishFromSealedCheckpoint(t *testing.T) {
 	proof, sealed, err = BuildCheckpointProof(ctx, authority.reader(), 1, 0)
 	require.NoError(t, err)
 	calldata, err = EncodePublishCheckpoint(
-		ConsistencyReceipt{
-			ProtectedHeader:   protectedKS256,
-			Signature:         signReceiptKS256(t, signerKey, protectedKS256, sealed.Accumulator),
-			ConsistencyProofs: []ConsistencyProof{proof},
-			DelegationProof:   emptyDelegation(),
-		},
+		ks256Receipt(t, signerKey, sealed, proof),
 		InclusionProof{Index: 0, Path: [][32]byte{}},
 		idt0,
 		g0,
@@ -826,7 +851,8 @@ func TestES256RootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	harness := deployUnivocityKey(t, client, algES256, rootPub)
 
-	rootLogID := mustHex(t, "404142434445464748494a4b4c4d4e4f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "505152535455565758595a5b5c5d5e5f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))
@@ -1005,14 +1031,15 @@ func syntheticWebauthnDelegationProof(
 
 // TestWebAuthnRootDelegatedPublishFromSealedCheckpoints is the plan-2608-13
 // phase-3 end-to-end: a passkey-rooted (ALG_ES256_WEBAUTHN) user log's
-// checkpoint publishes against the v0.2.0 bytecode. The operator's ES256
-// authority root bootstraps the contract and seals the authority log; the
-// user's P-256 "passkey" signs the on-chain delegation as a synthetic
-// WebAuthn assertion authorizing a delegated ES256 sealing key; the sealed
-// checkpoint carries the proof — 3-element algData included — in its
-// unprotected header, and the publisher's decode of the stored object is the
-// exact calldata the contract accepts. The target grant sets the UV policy
-// flag, so the contract's user-verification check is exercised, not skipped.
+// checkpoint publishes against the univocityRelease bytecode. The
+// operator's ES256 authority root bootstraps the contract and seals the
+// authority log; the user's P-256 "passkey" signs the on-chain delegation
+// as a synthetic WebAuthn assertion authorizing a delegated ES256 sealing
+// key; the sealed checkpoint carries the proof — 3-element algData
+// included — in its unprotected header, and the publisher's decode of the
+// stored object is the exact calldata the contract accepts. The target
+// grant sets the UV policy flag, so the contract's user-verification check
+// is exercised, not skipped.
 func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 	ctx := t.Context()
 	client := startAnvil(t)
@@ -1033,7 +1060,8 @@ func TestWebAuthnRootDelegatedPublishFromSealedCheckpoints(t *testing.T) {
 
 	harness := deployUnivocityKey(t, client, algES256, authorityPub)
 
-	rootLogID := mustHex(t, "606162636465666768696a6b6c6d6e6f")
+	rootUUID := harness.rootLogID()
+	rootLogID := rootUUID[:]
 	targetLogID := mustHex(t, "707172737475767778797a7b7c7d7e7f")
 	rootLogId32 := bytes32FromLow(t, hex.EncodeToString(rootLogID))
 	targetLogId32 := bytes32FromLow(t, hex.EncodeToString(targetLogID))

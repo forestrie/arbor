@@ -60,7 +60,7 @@ func TestAssemblePublishFromStoredGrants(t *testing.T) {
 	root.key.PublicKey.Y.FillBytes(rootPub[32:])
 	harness := deployUnivocityKey(t, client, algES256, rootPub)
 
-	rootUUID := testLogID(t, "60616263-6465-4667-a869-6a6b6c6d6e6f")
+	rootUUID := harness.rootLogID()
 	targetUUID := testLogID(t, "70717273-7475-4677-a879-7a7b7c7d7e7f")
 	rootLogID := rootUUID[:]
 	targetLogID := targetUUID[:]
