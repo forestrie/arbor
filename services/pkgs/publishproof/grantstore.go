@@ -146,6 +146,9 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	if err := cbor.Unmarshal(embedded, &inner); err != nil {
 		return StoredGrant{}, fmt.Errorf("decode grant payload: %w", err)
 	}
+	if err := CheckDeterministicCBOR(embedded); err != nil {
+		return StoredGrant{}, fmt.Errorf("grant payload: %w", err)
+	}
 	m := intKeyMap(inner)
 	if m == nil {
 		return StoredGrant{}, errors.New("grant payload must be an int-keyed CBOR map")
@@ -165,8 +168,8 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 		return StoredGrant{}, fmt.Errorf("grant owner-log-id: %w", err)
 	}
 	flags, ok := asBytes(m[grantKeyFlags])
-	if !ok || len(flags) == 0 || len(flags) > 8 {
-		return StoredGrant{}, errors.New("grant flags must be a 1..8-byte bstr")
+	if !ok || len(flags) != 8 {
+		return StoredGrant{}, errors.New("grant flags must be an 8-byte bstr")
 	}
 	maxHeight, ok := mapUint(m, grantKeyMaxHeight)
 	if !ok {
@@ -204,20 +207,49 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	return sg, nil
 }
 
-// paddedWire32 reads a grant log id, a <=32-byte bstr, left-padded to the
-// 32-byte wire form. It refuses a wire form whose high 16 bytes are not zero
-// with ErrGrantLogIDNotCanonical, before the grant reaches InnerHash.
+// paddedWire32 reads a grant log id, a bstr of exactly 32 bytes (spec
+// section 2.3 fixed widths). It refuses a wire form whose high 16 bytes are
+// not zero with ErrGrantLogIDNotCanonical, before the grant reaches
+// InnerHash.
 func paddedWire32(m map[int]any, label int) ([32]byte, error) {
 	b, ok := asBytes(m[label])
-	if !ok || len(b) == 0 || len(b) > 32 {
-		return [32]byte{}, errors.New("must be a <=32-byte bstr")
+	if !ok || len(b) != 32 {
+		return [32]byte{}, errors.New("must be a 32-byte bstr")
 	}
 	var out [32]byte
-	copy(out[32-len(b):], b)
+	copy(out[:], b)
 	if [16]byte(out[:16]) != [16]byte{} {
 		return [32]byte{}, ErrGrantLogIDNotCanonical
 	}
 	return out, nil
+}
+
+// CheckDeterministicCBOR refuses b unless it is core deterministic CBOR (RFC
+// 8949 section 4.2) with no duplicate map keys: it decodes b, re-encodes the
+// result deterministically and requires the same bytes. Spec section 2.3 has
+// a grant verifier refuse -65538 fields that are not deterministic CBOR, so
+// a grant has one acceptable encoding.
+func CheckDeterministicCBOR(b []byte) error {
+	dm, err := cbor.DecOptions{DupMapKey: cbor.DupMapKeyEnforcedAPF}.DecMode()
+	if err != nil {
+		return err
+	}
+	em, err := cbor.CoreDetEncOptions().EncMode()
+	if err != nil {
+		return err
+	}
+	var v any
+	if err := dm.Unmarshal(b, &v); err != nil {
+		return fmt.Errorf("not deterministic CBOR: %w", err)
+	}
+	again, err := em.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("not deterministic CBOR: %w", err)
+	}
+	if !bytes.Equal(again, b) {
+		return errors.New("not deterministic CBOR: re-encoding differs")
+	}
+	return nil
 }
 
 // ContentHash returns the grant's sequencing content hash, its entry-digest

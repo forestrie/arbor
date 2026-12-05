@@ -30,6 +30,16 @@ const (
 	tGrantKeyGrantData    = 6
 )
 
+// detCBOR is the core deterministic encoder for grant fields: the package
+// default cbor.Marshal leaves map keys unsorted, which a verifier refuses
+// (spec section 2.3).
+func detCBOR(t *testing.T) cbor.EncMode {
+	t.Helper()
+	em, err := cbor.CoreDetEncOptions().EncMode()
+	require.NoError(t, err)
+	return em
+}
+
 type storedGrantOpts struct {
 	logID       logid.UUID
 	ownerLogID  logid.UUID
@@ -50,7 +60,7 @@ func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 	t.Helper()
 	logWire := o.logID.ToPaddedWire32()
 	ownerWire := o.ownerLogID.ToPaddedWire32()
-	grantV0, err := cbor.Marshal(map[int64]any{
+	grantV0, err := detCBOR(t).Marshal(map[int64]any{
 		tGrantKeyLogID:      logWire[:],
 		tGrantKeyOwnerLogID: ownerWire[:],
 		tGrantKeyFlags:      o.flags,
@@ -197,7 +207,7 @@ func TestReadStoredGrantErrors(t *testing.T) {
 	// signed that way does not carry the inner hash, so it is refused.
 	t.Run("payload is sha256 of the grant CBOR (the -00 form)", func(t *testing.T) {
 		logWire, ownerWire := dataLog.ToPaddedWire32(), r.ToPaddedWire32()
-		embedded, err := cbor.Marshal(map[int64]any{
+		embedded, err := detCBOR(t).Marshal(map[int64]any{
 			tGrantKeyLogID: logWire[:], tGrantKeyOwnerLogID: ownerWire[:],
 			tGrantKeyFlags: testFlagsExtendData, tGrantKeyMaxHeight: uint64(1000),
 			tGrantKeyMinGrowth: uint64(0), tGrantKeyGrantData: make([]byte, 64),
@@ -361,7 +371,7 @@ func TestDecodeStoredGrant_LogIDHighHalf(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			embedded, err := cbor.Marshal(map[int64]any{
+			embedded, err := detCBOR(t).Marshal(map[int64]any{
 				tGrantKeyLogID:      c.key1,
 				tGrantKeyOwnerLogID: c.key2,
 				tGrantKeyFlags:      testFlagsExtendData,
@@ -449,9 +459,9 @@ var mmrProfile01GrantVerdicts = map[string]struct {
 	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
 	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
 	"reject/grant-owner-signature":                {skip: "the owner's signature is not checked when decoding"},
-	"reject/grant-owner-log-id-31-bytes":          {skip: "not refused yet: exact field widths (spec section 2.3)"},
-	"reject/grant-flags-7-bytes":                  {skip: "not refused yet: exact field widths (spec section 2.3)"},
-	"reject/grant-65538-keys-out-of-order":        {skip: "not refused yet: deterministic CBOR (spec section 2.3)"},
+	"reject/grant-owner-log-id-31-bytes":          {},
+	"reject/grant-flags-7-bytes":                  {},
+	"reject/grant-65538-keys-out-of-order":        {},
 }
 
 // TestDecodeStoredGrant_MMRProfile01Vectors decodes the protocol's -01

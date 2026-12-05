@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/forestrie/arbor/services/pkgs/logid"
+	"github.com/forestrie/arbor/services/pkgs/publishproof"
 	"github.com/forestrie/go-univocity/grant"
 	"github.com/fxamacker/cbor/v2"
 )
@@ -147,6 +148,9 @@ func decodeGrantPayload(b []byte) (Grant, error) {
 	if err := cbor.Unmarshal(b, &top); err != nil {
 		return Grant{}, fmt.Errorf("decode grant payload: %w", err)
 	}
+	if err := publishproof.CheckDeterministicCBOR(b); err != nil {
+		return Grant{}, fmt.Errorf("grant payload: %w", err)
+	}
 	m := decodeCBORIntKeyMap(top)
 	if m == nil {
 		return Grant{}, errors.New("grant payload must be an int-keyed CBOR map")
@@ -166,8 +170,8 @@ func decodeGrantPayload(b []byte) (Grant, error) {
 		return Grant{}, fmt.Errorf("grant ownerLogId (key 2): %w", err)
 	}
 	flags, ok := m.byteSlice(grantKeyFlags)
-	if !ok {
-		return Grant{}, errors.New("grant flags (key 3) must be bstr")
+	if !ok || len(flags) != 8 {
+		return Grant{}, errors.New("grant flags (key 3) must be an 8-byte bstr")
 	}
 	maxHeight, _ := m.uint(grantKeyMaxHeight)
 	minGrowth, _ := m.uint(grantKeyMinGrowth)
@@ -232,14 +236,14 @@ func asByteSlice(v interface{}) ([]byte, bool) {
 	}
 }
 
-// logidFromWire decodes a grant log id from <=32-byte padded wire bstr. The
+// logidFromWire decodes a grant log id from its 32-byte wire bstr. The
 // UUID is the low 16 bytes of the 32-byte wire form; a wire form whose high
 // 16 bytes are not zero is refused with ErrGrantLogIDNotCanonical, not
 // truncated to its low half.
 func (m genesisIntMap) logidFromWire(label int) (logid.UUID, error) {
 	wire, ok := m.padded32(label)
 	if !ok {
-		return logid.Zero, errors.New("must be <=32-byte bstr")
+		return logid.Zero, errors.New("must be a 32-byte bstr")
 	}
 	if [16]byte(wire[:16]) != [16]byte{} {
 		return logid.Zero, ErrGrantLogIDNotCanonical
@@ -247,13 +251,13 @@ func (m genesisIntMap) logidFromWire(label int) (logid.UUID, error) {
 	return logid.FromPaddedWire32(wire[:]), nil
 }
 
-// padded32 returns a <=32-byte bstr left-padded to a 32-byte wire log id.
+// padded32 returns a bstr of exactly 32 bytes as a wire log id.
 func (m genesisIntMap) padded32(label int) ([32]byte, bool) {
 	b, ok := m.byteSlice(label)
-	if !ok || len(b) == 0 || len(b) > 32 {
+	if !ok || len(b) != 32 {
 		return [32]byte{}, false
 	}
 	var out [32]byte
-	copy(out[32-len(b):], b)
+	copy(out[:], b)
 	return out, true
 }

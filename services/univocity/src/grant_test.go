@@ -131,7 +131,7 @@ func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []b
 		grantKeyMinGrowth:  g.MinGrowth,
 		grantKeyGrantData:  g.GrantData,
 	}
-	embedded, err := cbor.Marshal(inner)
+	embedded, err := canonicalCBOR.Marshal(inner)
 	if err != nil {
 		t.Fatalf("encode grant: %v", err)
 	}
@@ -165,7 +165,7 @@ func buildGrantStatementKS256(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant
 		grantKeyMinGrowth:  g.MinGrowth,
 		grantKeyGrantData:  g.GrantData,
 	}
-	embedded, err := cbor.Marshal(inner)
+	embedded, err := canonicalCBOR.Marshal(inner)
 	if err != nil {
 		t.Fatalf("encode grant: %v", err)
 	}
@@ -913,7 +913,7 @@ func TestDecodeGrantPayload_LogIDHighHalf(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			payload, err := cbor.Marshal(map[int64]any{
+			payload, err := canonicalCBOR.Marshal(map[int64]any{
 				grantKeyLogID:      c.key1,
 				grantKeyOwnerLogID: c.key2,
 				grantKeyFlags:      make([]byte, 8),
@@ -986,9 +986,9 @@ var mmrProfile01GrantVerdicts = map[string]struct {
 	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
 	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
 	"reject/grant-owner-signature":                {skip: "the owner's signature is checked by verifyGrantChain, not when decoding"},
-	"reject/grant-owner-log-id-31-bytes":          {skip: "not refused yet: exact field widths (spec section 2.3)"},
-	"reject/grant-flags-7-bytes":                  {skip: "not refused yet: exact field widths (spec section 2.3)"},
-	"reject/grant-65538-keys-out-of-order":        {skip: "not refused yet: deterministic CBOR (spec section 2.3)"},
+	"reject/grant-owner-log-id-31-bytes":          {},
+	"reject/grant-flags-7-bytes":                  {},
+	"reject/grant-65538-keys-out-of-order":        {},
 }
 
 // TestDecodeTransparentStatement_MMRProfile01Vectors decodes the protocol's

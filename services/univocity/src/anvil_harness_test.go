@@ -133,7 +133,7 @@ func (m *avObjects) putPublishedGrant(t *testing.T, r, subject logid.UUID, flags
 	t.Helper()
 	logWire, ownerWire := subject.ToPaddedWire32(), r.ToPaddedWire32()
 	flagBytes := binary.BigEndian.AppendUint64(nil, flags)
-	embedded, err := cbor.Marshal(map[int64]any{
+	embedded, err := canonicalCBOR.Marshal(map[int64]any{
 		1: logWire[:], 2: ownerWire[:], 3: flagBytes, 4: uint64(1000), 5: uint64(0), 6: grantData,
 	})
 	if err != nil {
