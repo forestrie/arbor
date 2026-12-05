@@ -977,8 +977,10 @@ type mmrProfile01GrantRow struct {
 // decoder does not judge says why, and is skipped so it stays visible.
 var mmrProfile01GrantVerdicts = map[string]struct {
 	accept bool
-	logID  bool   // refused as ErrGrantLogIDNotCanonical
-	skip   string // not this decoder's verdict
+	logID  bool // refused as ErrGrantLogIDNotCanonical
+	// decodes, but the owner's signature does not verify
+	sigInvalid bool
+	skip       string // not this decoder's verdict
 }{
 	"accept/grant-one-receipt":                    {accept: true},
 	"accept/grant-owner-signature-high-s":         {accept: true},
@@ -997,7 +999,7 @@ var mmrProfile01GrantVerdicts = map[string]struct {
 	"reject/grant-colliding-with-a-statement":     {logID: true},
 	"reject/grant-two-receipts":                   {skip: "receipts at 394 are not read when decoding"},
 	"reject/grant-receipt-high-s":                 {skip: "receipts at 394 are not read when decoding"},
-	"reject/grant-owner-signature":                {skip: "the owner's signature is checked by verifyGrantChain, not when decoding"},
+	"reject/grant-owner-signature":                {sigInvalid: true},
 	"reject/grant-owner-log-id-31-bytes":          {},
 	"reject/grant-flags-7-bytes":                  {},
 	"reject/grant-65538-keys-out-of-order":        {},
@@ -1012,11 +1014,18 @@ func TestDecodeTransparentStatement_MMRProfile01Vectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var doc struct {
+		Keys struct {
+			GrantOwner struct {
+				X string `json:"public_x_hex"`
+				Y string `json:"public_y_hex"`
+			} `json:"grant_owner"`
+		} `json:"keys"`
 		Rows []mmrProfile01GrantRow `json:"transparent_statements"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
+	ownerKey := append(mustHexBytes(t, doc.Keys.GrantOwner.X), mustHexBytes(t, doc.Keys.GrantOwner.Y)...)
 	n := 0
 	for _, row := range doc.Rows {
 		if row.Kind != "grant" {
@@ -1032,6 +1041,16 @@ func TestDecodeTransparentStatement_MMRProfile01Vectors(t *testing.T) {
 				t.Skip(verdict.skip)
 			}
 			ts, err := decodeTransparentStatement(mustHexBytes(t, row.Hex))
+			if verdict.sigInvalid {
+				if err != nil {
+					t.Fatalf("decodeTransparentStatement: %v", err)
+				}
+				err = verifyGrantEnvelope(context.Background(), ts.cose, coseAlgES256, ownerKey, nil)
+				if !errors.Is(err, ErrGrantSignatureInvalid) {
+					t.Fatalf("want errors.Is(err, ErrGrantSignatureInvalid), got %v", err)
+				}
+				return
+			}
 			if !verdict.accept {
 				if err == nil {
 					t.Fatal("decodeTransparentStatement: want error, got nil")
@@ -1046,6 +1065,9 @@ func TestDecodeTransparentStatement_MMRProfile01Vectors(t *testing.T) {
 			}
 			if got := hex.EncodeToString(ts.cose.payload); got != row.Expect.EntryDigest {
 				t.Fatalf("payload %s, want the entry-digest %s", got, row.Expect.EntryDigest)
+			}
+			if err := verifyGrantEnvelope(context.Background(), ts.cose, coseAlgES256, ownerKey, nil); err != nil {
+				t.Fatalf("verifyGrantEnvelope: %v", err)
 			}
 		})
 	}
