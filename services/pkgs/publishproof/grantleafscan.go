@@ -31,8 +31,9 @@ type GrantLeaf struct {
 // StoredGrantContentHash decodes a stored grant transparent statement (the raw
 // COSE bytes the public grant store holds) and returns the grant's content
 // hash, its entry-digest (ADR-0072 D3): the value ranger commits under the
-// grant's idtimestamp and canopy enqueues. It does not
-// need the idtimestamp header, which may be absent or still zero.
+// grant's idtimestamp and canopy enqueues. The idtimestamp is not a header
+// in -01 (label -65537 is retired; the receipt's ts-leaf-data carries it),
+// and this function needs none.
 func StoredGrantContentHash(raw []byte) ([32]byte, error) {
 	sg, err := decodeStoredGrant(clampObject(raw), requestAuthLog)
 	if err != nil {
