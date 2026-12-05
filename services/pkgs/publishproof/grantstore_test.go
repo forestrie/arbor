@@ -333,6 +333,8 @@ func TestDecodeStoredGrant_StrictFields(t *testing.T) {
 	flags := []byte{0, 0, 0, 0, 0, 0, 0, 3}
 	grantData := bytes.Repeat([]byte{9}, 64)
 	digest := grant.InnerHash(logWire[:], flags, 1000, 0, logWire[:], grantData)
+	zeroMaxHeight := grant.InnerHash(logWire[:], flags, 0, 0, logWire[:], grantData)
+	zeroMinGrowth := digest
 	fields := func(edit func(m map[uint64]any)) []byte {
 		m := map[uint64]any{
 			1: logWire[:], 2: logWire[:], 3: flags,
@@ -347,22 +349,38 @@ func TestDecodeStoredGrant_StrictFields(t *testing.T) {
 		name string
 		edit func(m map[uint64]any)
 		ok   bool
+		// signed, when set, is the digest the grant is signed over
+		signed *[32]byte
+		// wantErr, when set, is a substring the refusal must carry
+		wantErr string
 	}{
-		{"the signed encoding", func(m map[uint64]any) {}, true},
-		{"key 1 tagged", func(m map[uint64]any) { m[1] = cbor.Tag{Number: 64, Content: logWire[:]} }, false},
-		{"key 6 a text string", func(m map[uint64]any) { m[6] = string(grantData) }, false},
-		{"extra key 9", func(m map[uint64]any) { m[9] = uint64(1) }, false},
+		{"the signed encoding", func(m map[uint64]any) {}, true, nil, ""},
+		{"key 1 tagged", func(m map[uint64]any) { m[1] = cbor.Tag{Number: 64, Content: logWire[:]} }, false, nil, ""},
+		{"key 6 a text string", func(m map[uint64]any) { m[6] = string(grantData) }, false, nil, ""},
+		{"extra key 9", func(m map[uint64]any) { m[9] = uint64(1) }, false, nil, ""},
+		// A mistyped key 4 or 5 read as 0 would verify against an inner
+		// hash computed with 0, so sign over that hash: only the type
+		// check can refuse these.
+		{"key 4 negative", func(m map[uint64]any) { m[4] = int64(-1) }, false, &zeroMaxHeight, "max-height"},
+		{"key 4 a text string", func(m map[uint64]any) { m[4] = "1000" }, false, &zeroMaxHeight, "max-height"},
+		{"key 5 negative", func(m map[uint64]any) { m[5] = int64(-1) }, false, &zeroMinGrowth, "min-growth"},
+		{"key 5 a text string", func(m map[uint64]any) { m[5] = "0" }, false, &zeroMinGrowth, "min-growth"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			signed := digest
+			if c.signed != nil {
+				signed = *c.signed
+			}
 			sign1, err := cbor.Marshal([]any{[]byte{0xa1, 0x01, 0x26},
-				map[int64]any{tHeaderForestrieGrant: fields(c.edit)}, digest[:], make([]byte, 64)})
+				map[int64]any{tHeaderForestrieGrant: fields(c.edit)}, signed[:], make([]byte, 64)})
 			require.NoError(t, err)
 			_, err = decodeStoredGrant(sign1, requestAuthLog)
 			if c.ok {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
+				require.ErrorContains(t, err, c.wantErr)
 			}
 		})
 	}
