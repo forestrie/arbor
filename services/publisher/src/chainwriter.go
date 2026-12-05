@@ -582,6 +582,20 @@ var calldataInvalidReverts = map[string]struct{}{
 	// forever. Only a new seal (a new signed receipt) changes them.
 	"ConsistencyReceiptSizeMismatch": {},
 	"MissingSignedTreeSize":          {},
+	// univocity v0.6.0, MMR profile -01 (protocol ADR-0072): the receipt's
+	// protected header rules (vds 3, crit, bytewise label order, no repeated
+	// label, nesting at most 16) and the inclusion path bound of 62 are
+	// properties of the submitted bytes; only a new seal changes them.
+	"UnsupportedVds":       {},
+	"UnsupportedCrit":      {},
+	"HeaderLabelOrder":     {},
+	"DuplicateHeaderLabel": {},
+	"NestingTooDeep":       {},
+	"PathTooLong":          {},
+	// ADR-0076: a grant log id with a non-zero high half is a property of
+	// the stored grant the calldata carries. Not even a new seal changes
+	// it, so the log cannot publish until its grant is reissued.
+	"GrantLogIdNotCanonical": {},
 }
 
 // RevertIsCalldataInvalid reports whether a decoded revert reason can never be
@@ -661,5 +675,12 @@ const univocityErrorsABI = `[
   {"type":"error","name":"DelegationUserVerificationRequired","inputs":[]},
   {"type":"error","name":"DelegationRpIdMismatch","inputs":[]},
   {"type":"error","name":"ConsistencyReceiptSizeMismatch","inputs":[{"name":"claimed","type":"uint64"},{"name":"signed","type":"uint64"}]},
-  {"type":"error","name":"MissingSignedTreeSize","inputs":[]}
+  {"type":"error","name":"MissingSignedTreeSize","inputs":[]},
+  {"type":"error","name":"PathTooLong","inputs":[]},
+  {"type":"error","name":"UnsupportedVds","inputs":[]},
+  {"type":"error","name":"UnsupportedCrit","inputs":[]},
+  {"type":"error","name":"HeaderLabelOrder","inputs":[{"name":"offset","type":"uint256"}]},
+  {"type":"error","name":"DuplicateHeaderLabel","inputs":[{"name":"offset","type":"uint256"}]},
+  {"type":"error","name":"NestingTooDeep","inputs":[]},
+  {"type":"error","name":"GrantLogIdNotCanonical","inputs":[{"name":"logId","type":"bytes32"}]}
 ]`

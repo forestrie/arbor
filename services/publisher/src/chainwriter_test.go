@@ -108,6 +108,47 @@ func TestRevertClassificationSignedTreeSize(t *testing.T) {
 	}
 }
 
+// univocity v0.6.0 (MMR profile -01, protocol ADR-0072 and ADR-0076): the
+// new reverts are properties of the submitted bytes — a receipt's
+// protected header (vds, crit, label order and repeats, nesting), an
+// inclusion path past the 62 bound, or a grant log id with a non-zero high
+// half — so each must classify as calldata-invalid (settle + alert, don't
+// retry), stay a bounded metric label, and decode from its selector.
+func TestRevertClassificationV060(t *testing.T) {
+	w := newTestWriter(t)
+	errABI, err := abi.JSON(strings.NewReader(univocityErrorsABI))
+	if err != nil {
+		t.Fatalf("parse errors abi: %v", err)
+	}
+	for _, name := range []string{
+		"PathTooLong",
+		"UnsupportedVds",
+		"UnsupportedCrit",
+		"HeaderLabelOrder",
+		"DuplicateHeaderLabel",
+		"NestingTooDeep",
+		"GrantLogIdNotCanonical",
+	} {
+		if !RevertIsCalldataInvalid(name) {
+			t.Errorf("RevertIsCalldataInvalid(%q) = false, want true (permanent-failure shaped)", name)
+		}
+		if got := RevertLabel(name); got != name {
+			t.Errorf("RevertLabel(%q) = %q, want passthrough", name, got)
+		}
+		e, ok := errABI.Errors[name]
+		if !ok {
+			t.Errorf("%s missing from univocityErrorsABI", name)
+			continue
+		}
+		// The selector alone decodes; argument words, when present, are
+		// not needed to classify.
+		fake := &fakeDataError{data: "0x" + hex.EncodeToString(e.ID.Bytes()[:4])}
+		if reason, ok := w.classifyRevert(fake); !ok || reason != name {
+			t.Errorf("classifyRevert(%s selector) = %q, %v, want %q", name, reason, ok, name)
+		}
+	}
+}
+
 func TestClassifyRevertInconsistentReceiptSignature(t *testing.T) {
 	w := newTestWriter(t)
 
@@ -203,6 +244,19 @@ var pinnedErrorSelectors = map[string]string{
 	// univocity v0.4.0: a consistency proof with the wrong number of right
 	// peaks.
 	"ConsistencyRightPeakCountMismatch": "ab81d424",
+	// univocity v0.6.0: MMR profile -01 (protocol ADR-0072) protected header
+	// rules and path bound, and the grant log-id rule (ADR-0076).
+	// HeaderLabelOrder and DuplicateHeaderLabel take a uint256 offset in
+	// v0.6.0 (an int64 key before), so their selectors are the v0.6.0 ones.
+	// NestingTooDeep reverts from assembly and is absent from the release
+	// ABI; its selector is the one cosecbor.sol's stepOver writes.
+	"PathTooLong":            "fdc2bd98",
+	"UnsupportedVds":         "14e4a88e",
+	"UnsupportedCrit":        "0f0d29d1",
+	"HeaderLabelOrder":       "f5fb1a4c",
+	"DuplicateHeaderLabel":   "4fc8b51f",
+	"NestingTooDeep":         "857263fa",
+	"GrantLogIdNotCanonical": "55403ca3",
 }
 
 func TestUnivocityErrorsABISelectorsPinned(t *testing.T) {
