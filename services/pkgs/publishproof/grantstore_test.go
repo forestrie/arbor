@@ -285,3 +285,67 @@ func TestDecodeStoredGrant_RejectsObsoleteKeys(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeStoredGrant_LogIDHighHalf checks the grant log-id rule of
+// protocol ADR-0076: keys 1 and 2 carry the UUID in the low 16 bytes of
+// their 32-byte wire form, and a non-zero byte in the high 16 is refused
+// (grant_payload_mismatch). Key 1 beginning d2 84 is the case the rule
+// exists for: its inner-hash pre-image would begin as a statement's
+// data-hash input does.
+func TestDecodeStoredGrant_LogIDHighHalf(t *testing.T) {
+	uuidWire := func(first byte) []byte {
+		w := make([]byte, 32)
+		for i := 16; i < 32; i++ {
+			w[i] = byte(i)
+		}
+		w[16] = first
+		return w
+	}
+	withByte := func(w []byte, i int, b byte) []byte {
+		out := append([]byte{}, w...)
+		out[i] = b
+		return out
+	}
+	d284 := withByte(withByte(uuidWire(0x10), 0, 0xd2), 1, 0x84)
+	uuid := uuidWire(0x10)
+
+	cases := []struct {
+		name   string
+		key1   []byte
+		key2   []byte
+		refuse bool
+	}{
+		{"key 1 high byte 01", withByte(uuid, 0, 0x01), uuid, true},
+		{"key 2 high byte 01", uuid, withByte(uuid, 0, 0x01), true},
+		{"key 1 beginning d2 84", d284, uuid, true},
+		{"key 1 byte 15 set", withByte(uuid, 15, 0x01), uuid, true},
+		{"key 2 byte 15 set", uuid, withByte(uuid, 15, 0x01), true},
+		{"a UUID", uuid, uuid, false},
+		{"a UUID beginning ff", uuidWire(0xff), uuidWire(0xff), false},
+		{"all zero", make([]byte, 32), make([]byte, 32), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			embedded, err := cbor.Marshal(map[int64]any{
+				tGrantKeyLogID:      c.key1,
+				tGrantKeyOwnerLogID: c.key2,
+				tGrantKeyFlags:      testFlagsExtendData,
+				tGrantKeyMaxHeight:  uint64(1000),
+				tGrantKeyMinGrowth:  uint64(0),
+				tGrantKeyGrantData:  make([]byte, 64),
+			})
+			require.NoError(t, err)
+			got, err := decodeStoredGrant(
+				encodeStoredGrantFromEmbedded(t, embedded, nil), requestDataLog)
+			if c.refuse {
+				require.ErrorIs(t, err, ErrGrantLogIDNotCanonical)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, c.key1, got.Grant.LogId[:])
+			require.Equal(t, c.key2, got.Grant.OwnerLogId[:])
+			require.Equal(t, logid.FromPaddedWire32(c.key1), got.LogID)
+			require.Equal(t, logid.FromPaddedWire32(c.key2), got.OwnerLogID)
+		})
+	}
+}

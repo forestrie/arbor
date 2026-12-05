@@ -866,3 +866,74 @@ func TestDecodeGrantPayload_RejectsObsoleteKeys(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeGrantPayload_LogIDHighHalf checks the grant log-id rule of
+// protocol ADR-0076: keys 1 and 2 carry the UUID in the low 16 bytes of
+// their 32-byte wire form, and a non-zero byte in the high 16 is refused
+// (grant_payload_mismatch) rather than dropped. Key 1 beginning d2 84 is
+// the case the rule exists for: its inner-hash pre-image would begin as a
+// statement's data-hash input does.
+func TestDecodeGrantPayload_LogIDHighHalf(t *testing.T) {
+	uuidWire := func(first byte) []byte {
+		w := make([]byte, 32)
+		for i := 16; i < 32; i++ {
+			w[i] = byte(i)
+		}
+		w[16] = first
+		return w
+	}
+	withByte := func(w []byte, i int, b byte) []byte {
+		out := append([]byte{}, w...)
+		out[i] = b
+		return out
+	}
+	d284 := withByte(withByte(uuidWire(0x10), 0, 0xd2), 1, 0x84)
+	uuid := uuidWire(0x10)
+
+	cases := []struct {
+		name   string
+		key1   []byte
+		key2   []byte
+		refuse bool
+	}{
+		{"key 1 high byte 01", withByte(uuid, 0, 0x01), uuid, true},
+		{"key 2 high byte 01", uuid, withByte(uuid, 0, 0x01), true},
+		{"key 1 beginning d2 84", d284, uuid, true},
+		{"key 1 byte 15 set", withByte(uuid, 15, 0x01), uuid, true},
+		{"key 2 byte 15 set", uuid, withByte(uuid, 15, 0x01), true},
+		{"a UUID", uuid, uuid, false},
+		{"a UUID beginning ff", uuidWire(0xff), uuidWire(0xff), false},
+		{"all zero", make([]byte, 32), make([]byte, 32), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			payload, err := cbor.Marshal(map[int64]any{
+				grantKeyLogID:      c.key1,
+				grantKeyOwnerLogID: c.key2,
+				grantKeyFlags:      make([]byte, 8),
+				grantKeyMaxHeight:  uint64(1000),
+				grantKeyMinGrowth:  uint64(0),
+				grantKeyGrantData:  make([]byte, 64),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := decodeGrantPayload(payload)
+			if c.refuse {
+				if !errors.Is(err, ErrGrantLogIDNotCanonical) {
+					t.Fatalf("want errors.Is(err, ErrGrantLogIDNotCanonical), got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeGrantPayload: %v", err)
+			}
+			if want := logid.FromPaddedWire32(c.key1); g.LogID != want {
+				t.Errorf("LogID = %s, want %s", g.LogID, want)
+			}
+			if want := logid.FromPaddedWire32(c.key2); g.OwnerLogID != want {
+				t.Errorf("OwnerLogID = %s, want %s", g.OwnerLogID, want)
+			}
+		})
+	}
+}

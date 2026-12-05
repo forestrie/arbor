@@ -52,6 +52,15 @@ const (
 // retired kind field). Callers can use errors.Is(err, ErrGrantObsoleteKey).
 var ErrGrantObsoleteKey = errors.New("grant carries an obsolete CBOR key (7 signer or 8 kind)")
 
+// ErrGrantLogIDNotCanonical is returned by decodeStoredGrant when grant key 1
+// (logId) or key 2 (ownerLogId) has a non-zero byte in the high 16 bytes of
+// its 32-byte wire form. A log id is its UUID in the low half, so a grant's
+// inner-hash pre-image cannot begin d2 84 as a statement's data-hash input
+// does (grant_payload_mismatch, protocol ADR-0076,
+// https://github.com/forestrie/protocol/blob/main/adr/adr-0076-sec-grant-log-ids-have-a-zero-high-half.md).
+// univocity v0.6.0 reverts GrantLogIdNotCanonical on the same rule.
+var ErrGrantLogIDNotCanonical = errors.New("grant log id has a non-zero high 16 bytes")
+
 // Grant-class request values (univocity constants.sol: high 32 bits of the
 // caller-supplied request select the log kind for first checkpoints).
 var (
@@ -149,13 +158,13 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	if _, ok := m[grantKeyObsoleteKind]; ok {
 		return StoredGrant{}, fmt.Errorf("grant payload carries retired key %d (kind): %w", grantKeyObsoleteKind, ErrGrantObsoleteKey)
 	}
-	logWire, ok := paddedWire32(m, grantKeyLogID)
-	if !ok {
-		return StoredGrant{}, errors.New("grant log-id must be a <=32-byte bstr")
+	logWire, err := paddedWire32(m, grantKeyLogID)
+	if err != nil {
+		return StoredGrant{}, fmt.Errorf("grant log-id: %w", err)
 	}
-	ownerWire, ok := paddedWire32(m, grantKeyOwnerLogID)
-	if !ok {
-		return StoredGrant{}, errors.New("grant owner-log-id must be a <=32-byte bstr")
+	ownerWire, err := paddedWire32(m, grantKeyOwnerLogID)
+	if err != nil {
+		return StoredGrant{}, fmt.Errorf("grant owner-log-id: %w", err)
 	}
 	flags, ok := asBytes(m[grantKeyFlags])
 	if !ok || len(flags) == 0 || len(flags) > 8 {
@@ -189,15 +198,20 @@ func decodeStoredGrant(raw []byte, request *big.Int) (StoredGrant, error) {
 	}, nil
 }
 
-// paddedWire32 reads a <=32-byte bstr left-padded to the 32-byte wire form.
-func paddedWire32(m map[int]any, label int) ([32]byte, bool) {
+// paddedWire32 reads a grant log id, a <=32-byte bstr, left-padded to the
+// 32-byte wire form. It refuses a wire form whose high 16 bytes are not zero
+// with ErrGrantLogIDNotCanonical, before the grant reaches InnerHash.
+func paddedWire32(m map[int]any, label int) ([32]byte, error) {
 	b, ok := asBytes(m[label])
 	if !ok || len(b) == 0 || len(b) > 32 {
-		return [32]byte{}, false
+		return [32]byte{}, errors.New("must be a <=32-byte bstr")
 	}
 	var out [32]byte
 	copy(out[32-len(b):], b)
-	return out, true
+	if [16]byte(out[:16]) != [16]byte{} {
+		return [32]byte{}, ErrGrantLogIDNotCanonical
+	}
+	return out, nil
 }
 
 // ContentHash returns the grant's sequencing content hash, its entry-digest

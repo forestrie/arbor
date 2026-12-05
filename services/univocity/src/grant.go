@@ -48,6 +48,14 @@ var (
 	// carries CBOR key 7 (the retired signer field) or key 8 (the retired
 	// kind field). Callers can use errors.Is(err, ErrGrantObsoleteKey).
 	ErrGrantObsoleteKey = errors.New("grant carries an obsolete CBOR key (7 signer or 8 kind)")
+
+	// ErrGrantLogIDNotCanonical is returned by decodeGrantPayload when key 1
+	// (logId) or key 2 (ownerLogId) has a non-zero byte in the high 16 bytes
+	// of its 32-byte wire form. A log id is its UUID in the low half, so a
+	// grant's inner-hash pre-image cannot begin d2 84 as a statement's
+	// data-hash input does (grant_payload_mismatch, protocol ADR-0076,
+	// https://github.com/forestrie/protocol/blob/main/adr/adr-0076-sec-grant-log-ids-have-a-zero-high-half.md).
+	ErrGrantLogIDNotCanonical = errors.New("grant log id has a non-zero high 16 bytes")
 )
 
 // Grant is a decoded Forestrie-Grant v0 (the inner CBOR payload, keys 1-6).
@@ -129,13 +137,13 @@ func decodeGrantPayload(b []byte) (Grant, error) {
 	if m.has(grantKeyObsoleteKind) {
 		return Grant{}, fmt.Errorf("grant payload carries retired key %d (kind): %w", grantKeyObsoleteKind, ErrGrantObsoleteKey)
 	}
-	logID, ok := m.logidFromWire(grantKeyLogID)
-	if !ok {
-		return Grant{}, errors.New("grant logId (key 1) must be <=32-byte bstr")
+	logID, err := m.logidFromWire(grantKeyLogID)
+	if err != nil {
+		return Grant{}, fmt.Errorf("grant logId (key 1): %w", err)
 	}
-	ownerLogID, ok := m.logidFromWire(grantKeyOwnerLogID)
-	if !ok {
-		return Grant{}, errors.New("grant ownerLogId (key 2) must be <=32-byte bstr")
+	ownerLogID, err := m.logidFromWire(grantKeyOwnerLogID)
+	if err != nil {
+		return Grant{}, fmt.Errorf("grant ownerLogId (key 2): %w", err)
 	}
 	flags, ok := m.byteSlice(grantKeyFlags)
 	if !ok {
@@ -204,13 +212,19 @@ func asByteSlice(v interface{}) ([]byte, bool) {
 	}
 }
 
-// logidFromWire decodes a grant log id from <=32-byte padded wire bstr.
-func (m genesisIntMap) logidFromWire(label int) (logid.UUID, bool) {
+// logidFromWire decodes a grant log id from <=32-byte padded wire bstr. The
+// UUID is the low 16 bytes of the 32-byte wire form; a wire form whose high
+// 16 bytes are not zero is refused with ErrGrantLogIDNotCanonical, not
+// truncated to its low half.
+func (m genesisIntMap) logidFromWire(label int) (logid.UUID, error) {
 	wire, ok := m.padded32(label)
 	if !ok {
-		return logid.Zero, false
+		return logid.Zero, errors.New("must be <=32-byte bstr")
 	}
-	return logid.FromPaddedWire32(wire[:]), true
+	if [16]byte(wire[:16]) != [16]byte{} {
+		return logid.Zero, ErrGrantLogIDNotCanonical
+	}
+	return logid.FromPaddedWire32(wire[:]), nil
 }
 
 // padded32 returns a <=32-byte bstr left-padded to a 32-byte wire log id.
