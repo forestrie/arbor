@@ -750,9 +750,10 @@ func TestHandlePostGrantAndAuthorize_HTTP(t *testing.T) {
 // grant_vectors.json and grant_vectors_negative.json under testdata/ are
 // forestrie/protocol's conformance vectors for the keys 0-6 grant wire
 // format (see testdata/SOURCE for provenance). Their expected_cbor_hex /
-// cbor_hex is the go-univocity "response form" (key 0 idtimestamp present);
-// decodeGrantPayload decodes only the embedded grant body (keys 1-6) and
-// ignores an unused key 0, so the same bytes exercise both decoders.
+// cbor_hex is the go-univocity "response form" (key 0 idtimestamp present).
+// The strict decoder refuses any map that does not hold exactly keys 1-6, so
+// the tests strip key 0 first (withoutIdtimestampKey) and the embedded grant
+// body (keys 1-6) is what both decoders read.
 
 type protocolGrantVector struct {
 	Description     string `json:"description"`

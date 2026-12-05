@@ -121,9 +121,8 @@ var (
 )
 
 // A stored data-log grant yields the calldata PublishGrant (flags in the low
-// bytes of the uint256 grant, request from the grant class). An idtimestamp
-// header, if present, is ignored: the publisher takes the idtimestamp from
-// the grant's leaf in the owner log.
+// bytes of the uint256 grant, request from the grant class). The publisher
+// takes the idtimestamp from the grant's leaf in the owner log.
 func TestReadStoredGrantDataLog(t *testing.T) {
 	r := testLogID(t, "10000000-0000-4000-8000-000000000001")
 	dataLog := testLogID(t, "20000000-0000-4000-8000-000000000002")
@@ -237,9 +236,9 @@ type fixtureEntry struct {
 // forestrie/protocol's conformance vectors for the keys 0-6 grant wire
 // format (see testdata/SOURCE.grant_vectors for provenance). Their
 // expected_cbor_hex / cbor_hex is the go-univocity "response form" (key 0
-// idtimestamp present); decodeStoredGrant decodes only the embedded grant
-// body (keys 1-6) and ignores an unused key 0, so the same bytes exercise
-// both arbor decoders.
+// idtimestamp present). The strict decoder refuses any map that does not
+// hold exactly keys 1-6, so the tests strip key 0 first (withoutIdtimestampKey)
+// and the embedded grant body (keys 1-6) is what both arbor decoders read.
 
 type protocolGrantVector struct {
 	Description     string `json:"description"`
