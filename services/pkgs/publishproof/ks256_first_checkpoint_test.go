@@ -57,7 +57,7 @@ func TestKS256RootFirstCheckpointCoversGrantsSequencedBeforeIt(t *testing.T) {
 	childUUID := testLogID(t, "e0e1e2e3-e4e5-46e7-a8e9-eaebecedeeef")
 	idts := f.nextIdtimestamp()
 	storedGrantFor(t, f.objects, f.rootUUID, childUUID, "auth-log",
-		gfCreate|gfExtend|gfAuthLog, idTimestamp(idts), childAddr.Bytes())
+		gfCreate|gfExtend|gfAuthLog, childAddr.Bytes())
 	f.authority.addEntry(idts, f.grantContent(childUUID))
 	f.authority.commitAndSeal()
 
@@ -161,7 +161,7 @@ func newKS256Forest(t *testing.T) *ks256Forest {
 	// The root self-grant carries the zero idtimestamp, the convention for a
 	// forest's bootstrap grant (see TestAssemblePublishFromStoredGrants).
 	storedGrantFor(t, objects, f.rootUUID, f.rootUUID, "auth-log",
-		gfCreate|gfExtend|gfAuthLog, [8]byte{}, rootAddr.Bytes())
+		gfCreate|gfExtend|gfAuthLog, rootAddr.Bytes())
 	f.authority = f.openLog(f.rootUUID, rootKey)
 	f.authority.addEntry(0, f.grantContent(f.rootUUID))
 	f.authority.commitAndSeal()
@@ -175,7 +175,7 @@ func (f *ks256Forest) grantChild(id logid.UUID, grantData []byte) {
 	f.t.Helper()
 	idts := f.nextIdtimestamp()
 	storedGrantFor(f.t, f.objects, f.rootUUID, id, "auth-log",
-		gfCreate|gfExtend|gfAuthLog, idTimestamp(idts), grantData)
+		gfCreate|gfExtend|gfAuthLog, grantData)
 	f.authority.addEntry(idts, f.grantContent(id))
 	f.authority.commitAndSeal()
 	f.publish(f.rootUUID, f.authority, "root extend with the grant for "+id.String())

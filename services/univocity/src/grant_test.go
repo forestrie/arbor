@@ -115,10 +115,6 @@ func signSign1KS256(t *testing.T, priv *ecdsa.PrivateKey, protected, payloadDige
 	return out
 }
 
-// headerIdtimestampZero is the unprotected -65537 label canopy fills with a
-// zero placeholder. Univocity neither reads nor writes it.
-const headerIdtimestampZero = -65537
-
 func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []byte {
 	t.Helper()
 	logWire := g.LogID.ToPaddedWire32()
@@ -142,8 +138,7 @@ func buildGrantStatement(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant) []b
 	}
 	sig := signSign1(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
-		headerForestrieGrant:  embedded,
-		headerIdtimestampZero: make([]byte, 8),
+		headerForestrieGrant: embedded,
 	}
 	cose := []interface{}{protected, unprot, digest[:], sig}
 	out, err := cbor.Marshal(cose)
@@ -176,8 +171,7 @@ func buildGrantStatementKS256(t *testing.T, ownerPriv *ecdsa.PrivateKey, g Grant
 	}
 	sig := signSign1KS256(t, ownerPriv, protected, digest[:])
 	unprot := map[interface{}]interface{}{
-		headerForestrieGrant:  embedded,
-		headerIdtimestampZero: make([]byte, 8),
+		headerForestrieGrant: embedded,
 	}
 	cose := []interface{}{protected, unprot, digest[:], sig}
 	out, err := cbor.Marshal(cose)

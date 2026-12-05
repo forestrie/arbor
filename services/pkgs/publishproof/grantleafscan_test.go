@@ -146,9 +146,9 @@ func idtsBe(v uint64) [8]byte {
 	return b
 }
 
-// scanTestGrant builds a stored grant statement with the given idtimestamp
-// header and the content hash ranger would commit for it.
-func scanTestGrant(t *testing.T, idts []byte) ([]byte, [32]byte) {
+// scanTestGrant builds a stored grant statement and the content hash ranger
+// would commit for it.
+func scanTestGrant(t *testing.T) ([]byte, [32]byte) {
 	t.Helper()
 	owner := testLogID(t, "10000000-0000-4000-8000-000000000001")
 	subject := testLogID(t, "20000000-0000-4000-8000-000000000002")
@@ -156,40 +156,33 @@ func scanTestGrant(t *testing.T, idts []byte) ([]byte, [32]byte) {
 	grantData[0] = 0xcd
 	raw := encodeStoredGrant(t, storedGrantOpts{
 		logID: subject, ownerLogID: owner, flags: testFlagsExtendData,
-		maxHeight: 1000, minGrowth: 2, grantData: grantData, idts: idts,
+		maxHeight: 1000, minGrowth: 2, grantData: grantData,
 	})
 	lw, ow := subject.ToPaddedWire32(), owner.ToPaddedWire32()
 	want := grant.InnerHash(lw[:], testFlagsExtendData, 1000, 2, ow[:], grantData)
 	return raw, want
 }
 
-// The scan locates a grant whose idtimestamp the stored statement never
-// recorded (header absent, or still the zero placeholder), recovering the
-// idtimestamp from the owner log's leaf table.
+// The scan locates a grant whose statement carries no idtimestamp (-01
+// carries it in the receipt's ts-leaf-data), recovering the idtimestamp from
+// the owner log's leaf table.
 func TestScanGrantLeafFindsGrantWithoutStoredIDTimestamp(t *testing.T) {
-	for name, idts := range map[string][]byte{
-		"header absent": nil,
-		"header zero":   make([]byte, 8),
-	} {
-		t.Run(name, func(t *testing.T) {
-			raw, want := scanTestGrant(t, idts)
-			hash, err := StoredGrantContentHash(raw)
-			require.NoError(t, err)
-			require.Equal(t, want, hash)
+	raw, want := scanTestGrant(t)
+	hash, err := StoredGrantContentHash(raw)
+	require.NoError(t, err)
+	require.Equal(t, want, hash)
 
-			log := newGrowingOwnerLog(t, fixtureMassifHeight)
-			log.append(entryN(1), entryN(2), fixtureEntry{idts: 250, contentHash: hash}, entryN(4))
+	log := newGrowingOwnerLog(t, fixtureMassifHeight)
+	log.append(entryN(1), entryN(2), fixtureEntry{idts: 250, contentHash: hash}, entryN(4))
 
-			gl, found, next, err := ScanGrantLeaf(t.Context(), log.reader(), hash, 0)
-			require.NoError(t, err)
-			require.True(t, found)
-			require.Equal(t, mmr.MMRIndex(2), gl.MMRIndex)
-			require.Equal(t, uint64(2), gl.LeafIndex)
-			require.Equal(t, idtsBe(250), gl.IDTimestampBe)
-			require.Equal(t, leafCommitment(gl.MMRIndex, fixtureEntry{idts: 250, contentHash: hash}), gl.Leaf)
-			require.Equal(t, uint64(3), next, "next resumes after the match")
-		})
-	}
+	gl, found, next, err := ScanGrantLeaf(t.Context(), log.reader(), hash, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, mmr.MMRIndex(2), gl.MMRIndex)
+	require.Equal(t, uint64(2), gl.LeafIndex)
+	require.Equal(t, idtsBe(250), gl.IDTimestampBe)
+	require.Equal(t, leafCommitment(gl.MMRIndex, fixtureEntry{idts: 250, contentHash: hash}), gl.Leaf)
+	require.Equal(t, uint64(3), next, "next resumes after the match")
 }
 
 func TestStoredGrantContentHashRejectsGarbage(t *testing.T) {

@@ -21,7 +21,6 @@ import (
 // mirrored by the univocity service grant.go). Redeclared so the tests pin the
 // wire contract independently of the implementation.
 const (
-	tHeaderIdtimestamp    = -65537
 	tHeaderForestrieGrant = -65538
 	tGrantKeyLogID        = 1
 	tGrantKeyOwnerLogID   = 2
@@ -48,15 +47,14 @@ type storedGrantOpts struct {
 	maxHeight   uint64
 	minGrowth   uint64
 	grantData   []byte
-	idts        []byte
 	breakDigest bool
 	tag18       bool
 }
 
 // encodeStoredGrant builds a stored grant transparent statement: a COSE Sign1
 // whose payload is the inner hash of the grant fields embedded at unprotected
-// -65538 (protocol ADR-0072 D3), with an idtimestamp in unprotected -65537
-// when o.idts is set.
+// -65538 (protocol ADR-0072 D3). The idtimestamp is not in the statement:
+// -01 carries it in the receipt's ts-leaf-data (spec section 2.3).
 func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 	t.Helper()
 	logWire := o.logID.ToPaddedWire32()
@@ -76,9 +74,6 @@ func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 		digest[0] ^= 0xff
 	}
 	unprotected := map[int64]any{tHeaderForestrieGrant: grantV0}
-	if o.idts != nil {
-		unprotected[tHeaderIdtimestamp] = o.idts
-	}
 	sign1 := []any{[]byte{0xa1, 0x01, 0x26}, unprotected, digest[:], make([]byte, 64)}
 	var doc any = sign1
 	if o.tag18 {
@@ -93,13 +88,10 @@ func encodeStoredGrant(t *testing.T, o storedGrantOpts) []byte {
 // (embedded) in a COSE Sign1 transparent statement, the way encodeStoredGrant
 // does from individual fields. Used to feed the forestrie/protocol grant
 // vectors (testdata/grant_vectors*.json) through decodeStoredGrant directly.
-func encodeStoredGrantFromEmbedded(t *testing.T, embedded, idts []byte) []byte {
+func encodeStoredGrantFromEmbedded(t *testing.T, embedded []byte) []byte {
 	t.Helper()
 	digest := embeddedInnerHash(t, embedded)
 	unprotected := map[int64]any{tHeaderForestrieGrant: embedded}
-	if idts != nil {
-		unprotected[tHeaderIdtimestamp] = idts
-	}
 	sign1 := []any{[]byte{0xa1, 0x01, 0x26}, unprotected, digest[:], make([]byte, 64)}
 	out, err := cbor.Marshal(sign1)
 	require.NoError(t, err)
@@ -126,7 +118,6 @@ func grantKeyForTest(r, subject logid.UUID, class string) string {
 
 var (
 	testFlagsExtendData = []byte{0, 0, 0, 0, 0, 0, 0, 2} // GF_DATA_LOG (low bit 1)
-	testIdts            = []byte{0, 0, 0, 0, 0, 0, 0, 7}
 )
 
 // A stored data-log grant yields the calldata PublishGrant (flags in the low
@@ -142,8 +133,7 @@ func TestReadStoredGrantDataLog(t *testing.T) {
 	store := mapGetter{
 		grantKeyForTest(r, dataLog, "data-log"): encodeStoredGrant(t, storedGrantOpts{
 			logID: dataLog, ownerLogID: r, flags: testFlagsExtendData,
-			maxHeight: 1000, minGrowth: 2, grantData: grantData, idts: testIdts,
-			tag18: true,
+			maxHeight: 1000, minGrowth: 2, grantData: grantData, tag18: true,
 		}),
 	}
 
@@ -197,7 +187,7 @@ func TestReadStoredGrantErrors(t *testing.T) {
 		store := mapGetter{
 			grantKeyForTest(r, dataLog, "data-log"): encodeStoredGrant(t, storedGrantOpts{
 				logID: dataLog, ownerLogID: r, flags: testFlagsExtendData,
-				grantData: make([]byte, 64), idts: testIdts, breakDigest: true,
+				grantData: make([]byte, 64), breakDigest: true,
 			}),
 		}
 		_, err := ReadStoredGrant(t.Context(), store, r, dataLog)
@@ -228,7 +218,7 @@ func TestReadStoredGrantErrors(t *testing.T) {
 		store := mapGetter{
 			grantKeyForTest(r, dataLog, "data-log"): encodeStoredGrant(t, storedGrantOpts{
 				logID: other, ownerLogID: r, flags: testFlagsExtendData,
-				grantData: make([]byte, 64), idts: testIdts,
+				grantData: make([]byte, 64),
 			}),
 		}
 		_, err := ReadStoredGrant(t.Context(), store, r, dataLog)
@@ -306,7 +296,7 @@ func TestDecodeStoredGrant_ProtocolVectors(t *testing.T) {
 
 	for _, v := range vectors {
 		t.Run(v.Description, func(t *testing.T) {
-			stmt := encodeStoredGrantFromEmbedded(t, withoutIdtimestampKey(t, mustHexBytes(t, v.ExpectedCBORHex)), nil)
+			stmt := encodeStoredGrantFromEmbedded(t, withoutIdtimestampKey(t, mustHexBytes(t, v.ExpectedCBORHex)))
 			got, err := decodeStoredGrant(stmt, requestAuthLog)
 			require.NoError(t, err)
 
@@ -397,7 +387,7 @@ func TestDecodeStoredGrant_RejectsObsoleteKeys(t *testing.T) {
 	for _, v := range vectors {
 		t.Run(v.Description, func(t *testing.T) {
 			require.True(t, v.MustReject, "vector must_reject flag")
-			stmt := encodeStoredGrantFromEmbedded(t, mustHexBytes(t, v.CBORHex), nil)
+			stmt := encodeStoredGrantFromEmbedded(t, mustHexBytes(t, v.CBORHex))
 			_, err := decodeStoredGrant(stmt, requestAuthLog)
 			require.Error(t, err)
 			if v.Reason == "obsolete_key" {
@@ -457,7 +447,7 @@ func TestDecodeStoredGrant_LogIDHighHalf(t *testing.T) {
 			})
 			require.NoError(t, err)
 			got, err := decodeStoredGrant(
-				encodeStoredGrantFromEmbedded(t, embedded, nil), requestDataLog)
+				encodeStoredGrantFromEmbedded(t, embedded), requestDataLog)
 			if c.refuse {
 				require.ErrorIs(t, err, ErrGrantLogIDNotCanonical)
 				return
