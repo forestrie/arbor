@@ -18,12 +18,12 @@ import (
 )
 
 // anchoredRecheck bounds how long an anchored answer that is not yet final
-// is served before the log's first checkpoint is looked for again.
-const anchoredRecheck = 5 * time.Minute
-
-// registrationPollInterval paces the LogRegistered watcher, which compares
-// a claimed log with the chain at its first checkpoint.
-const registrationPollInterval = 15 * time.Second
+// is served from the cache. The next read after that recomputes it with
+// point reads of the chain, which is where a first checkpoint that differs
+// from the log's claim is found and reported conflicted (devdocs ADR-0075
+// decision 8). A minute keeps that prompt at a few eth_calls a minute for
+// each such log still being read.
+const anchoredRecheck = time.Minute
 
 // reservationSweepInterval paces the removal of lapsed reservations. Reads
 // treat a lapsed reservation as absent, so this only bounds storage.
@@ -136,11 +136,9 @@ func main() {
 		Authorities:    univocity.NewAuthorityCache(cfg.LogForestCacheSize, anchoredRecheck),
 		Massifs:        univocity.NewMassifReaders(logFactory, cfg.MassifHeight),
 		Leaves:         publishproof.NewGrantLeafIndex(),
-		Registrations:  univocity.NewRegistrationWatcher(),
 	}
 	api.RegisterRoutes(mux)
 	go api.RunReservationSweeper(ctx, reservationSweepInterval)
-	go api.RunRegistrationWatcher(ctx, registrationPollInterval)
 
 	server := &http.Server{
 		Addr:    ":" + cfg.Port,

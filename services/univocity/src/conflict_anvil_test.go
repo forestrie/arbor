@@ -13,19 +13,18 @@ import (
 )
 
 // These tests run univocity against the real univocity contract (the
-// release anvilRelease names) on anvil: the contract's ABI, its
-// LogRegistered event and its logConfig decoding, rather than a mock chain.
+// release anvilRelease names) on anvil: the contract's ABI and its
+// logConfig decoding, rather than a mock chain.
 // A log whose first registration on chain differs from univocity's claim is
 // conflicted, final, and raises the alarm (devdocs ADR-0075 decision 8).
 
 // univocityOnAnvil is a deployed forest R with univocity wired to it.
 type univocityOnAnvil struct {
-	t      *testing.T
-	f      *avForest
-	api    *API
-	store  *fakeStore
-	mux    *http.ServeMux
-	forest ForestEntry
+	t     *testing.T
+	f     *avForest
+	api   *API
+	store *fakeStore
+	mux   *http.ServeMux
 }
 
 func newUnivocityOnAnvil(t *testing.T) *univocityOnAnvil {
@@ -50,11 +49,6 @@ func newUnivocityOnAnvil(t *testing.T) *univocityOnAnvil {
 		Bootstrap:   NewBootstrapCache(),
 		Authorities: NewAuthorityCache(100, 5*time.Minute),
 	}}
-	forest, _, err := u.api.resolveForestForLog(t.Context(), R, logid.UUID{})
-	if err != nil {
-		t.Fatalf("resolve forest: %v", err)
-	}
-	u.forest = forest
 	u.remount()
 	return u
 }
@@ -146,31 +140,6 @@ func TestAnvilConflict_MatchingClaimIsAnchored(t *testing.T) {
 	u.want(u.authority(C), stateAnchored, R, K)
 	if got := ConflictsDetected(); got != alarms {
 		t.Fatalf("conflicts detected %d, want %d", got, alarms)
-	}
-}
-
-// The watcher finds the registration from the LogRegistered event, raises the
-// alarm once, and the cached final answer does not raise it again.
-func TestAnvilConflict_WatcherDetectsRegistration(t *testing.T) {
-	u := newUnivocityOnAnvil(t)
-	R, C := u.f.R, testLogID(3)
-	K1, K2 := mustKS256Key(t), mustKS256Key(t)
-	u.claim(C, R, K1)
-
-	u.api.Registrations = NewRegistrationWatcher()
-	u.api.Registrations.watch(u.forest)
-	u.api.pollRegistrations(t.Context()) // first poll: catches up to the head
-	u.remount()
-
-	alarms := ConflictsDetected()
-	u.f.registerChild(C, K2)
-	u.api.pollRegistrations(t.Context())
-	if got := ConflictsDetected(); got != alarms+1 {
-		t.Fatalf("watcher: conflicts detected %d, want %d", got, alarms+1)
-	}
-	u.want(u.authority(C), stateConflicted, R, K2)
-	if got := ConflictsDetected(); got != alarms+1 {
-		t.Fatalf("read after watcher: conflicts detected %d, want %d (answer is final)", got, alarms+1)
 	}
 }
 

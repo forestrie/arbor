@@ -2,7 +2,6 @@ package univocity
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"errors"
 	"net/http"
@@ -95,7 +94,7 @@ func TestAuthority_CommittedChildOfAConflictedRootIsFinal(t *testing.T) {
 	wantStatus(t, f.post(f.grant(A, f.R, f.boot, mustKey(t)), intentCommit),
 		http.StatusCreated, "commit A")
 	f.chain.rootLogId = testLogID(99)
-	f.api.Authorities.evict(f.R) // as the watcher does at the other root's registration
+	f.pastRecheck() // the root's cached anchored answer is recomputed
 
 	resp, rec := f.authority(A.String())
 	wantStatus(t, rec, http.StatusOK, "child authority")
@@ -112,7 +111,7 @@ func TestAuthority_ReservedChildOfAConflictedRootIsNotFinal(t *testing.T) {
 	wantStatus(t, f.post(f.grant(A, f.R, f.boot, mustKey(t)), intentReserve),
 		http.StatusCreated, "reserve A")
 	f.chain.rootLogId = testLogID(99)
-	f.api.Authorities.evict(f.R)
+	f.pastRecheck()
 
 	resp, rec := f.authority(A.String())
 	wantStatus(t, rec, http.StatusOK, "child authority")
@@ -121,13 +120,19 @@ func TestAuthority_ReservedChildOfAConflictedRootIsNotFinal(t *testing.T) {
 	}
 }
 
+// pastRecheck moves the clock to the anchored recheck of the answers cached
+// now, so the next read recomputes them from the chain.
+func (f *claimFixture) pastRecheck() {
+	f.now = f.now.Add(fixtureRecheck)
+}
+
 // publishRoot marks the forest root as published on chain at size. Its first
-// checkpoint makes it the contract's root, and the LogRegistered watcher
-// then drops its answer from before (TestRegistrationWatcher_RootTurnsFinal).
+// checkpoint makes it the contract's root, and its answer from before is
+// recomputed at the recheck (TestAuthority_AnchoredRootIsSettledAtRecheck).
 func (f *claimFixture) publishRoot(size uint64) {
 	f.t.Helper()
 	f.chain.rootLogId = f.R
-	f.api.Authorities.evict(f.R)
+	f.pastRecheck()
 	f.chain.setLog(f.R, mockLog{
 		config: LogConfig{Kind: LogKindAuthority, AuthLogId: f.R, RootKey: xyConcat(f.boot)},
 		state:  f.logs.published(f.R, size),
@@ -295,7 +300,9 @@ func TestAuthority_FirstRegistrationDifferingFromClaimIsConflicted(t *testing.T)
 			chainOwner, chainKey := tc.owner(f), tc.key(key)
 			alarms := ConflictsDetected()
 			f.registerOnChain(A, chainOwner, chainKey)
-			f.now = f.now.Add(10 * time.Minute) // past the anchored re-check
+			// The cached anchored answer expires at the recheck, and the
+			// next read recomputes it from the chain.
+			f.pastRecheck()
 
 			resp, _ = f.authority(A.String())
 			wantState(t, resp, stateConflicted, "after a differing first registration")
@@ -320,126 +327,33 @@ func TestAuthority_FirstRegistrationDifferingFromClaimIsConflicted(t *testing.T)
 }
 
 // A root read before its first checkpoint is anchored but not final, and is
-// cached until re-check. Its own LogRegistered event makes it final at once.
-func TestRegistrationWatcher_RootTurnsFinal(t *testing.T) {
-	f := newClaimFixture(t)
-	w := NewRegistrationWatcher()
-	f.api.Registrations = w
-	f.remount()
-	resp, _ := f.authority(f.R.String())
-	if resp.State != stateAnchored || resp.Final {
-		t.Fatalf("root before its first checkpoint %+v; want anchored, not final", resp)
+// cached until the recheck. The first root checkpoint on its contract
+// settles it (platform rule P14): final if it is this root's, conflicted if
+// it is another root's. The read after the recheck finds which.
+func TestAuthority_AnchoredRootIsSettledAtRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		chainRoot func(f *claimFixture) logid.UUID
+		state     string
+	}{
+		{"its own first checkpoint", func(f *claimFixture) logid.UUID { return f.R }, stateAnchored},
+		{"another root's first checkpoint", func(*claimFixture) logid.UUID { return testLogID(99) }, stateConflicted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClaimFixture(t)
+			resp, _ := f.authority(f.R.String())
+			if resp.State != stateAnchored || resp.Final {
+				t.Fatalf("root before any checkpoint %+v; want anchored, not final", resp)
+			}
+
+			f.chain.rootLogId = tc.chainRoot(f)
+			f.pastRecheck()
+			resp, _ = f.authority(f.R.String())
+			if resp.State != tc.state || !resp.Final {
+				t.Fatalf("root after the recheck %+v; want %s, final", resp, tc.state)
+			}
+		})
 	}
-	f.api.pollRegistrations(t.Context()) // first poll: catches up to the head
-
-	f.chain.rootLogId = f.R
-	f.chain.emitRegistration(f.R, f.R)
-	f.api.pollRegistrations(t.Context())
-
-	resp, _ = f.authority(f.R.String())
-	if resp.State != stateAnchored || !resp.Final {
-		t.Fatalf("root after its first checkpoint %+v; want anchored, final", resp)
-	}
-}
-
-// Two forests bound to one contract: the root that publishes first takes
-// the contract, and the other can never publish there. When the winner's
-// registration is seen, the loser's anchored answer is dropped and it reads
-// conflicted at once, not after the anchored recheck.
-func TestRegistrationWatcher_LosingRootTurnsConflicted(t *testing.T) {
-	f := newClaimFixture(t)
-	f.api.Registrations = NewRegistrationWatcher()
-	f.remount()
-	resp, _ := f.authority(f.R.String())
-	if resp.State != stateAnchored || resp.Final {
-		t.Fatalf("root before any checkpoint %+v; want anchored, not final", resp)
-	}
-	f.api.pollRegistrations(t.Context()) // first poll: catches up to the head
-
-	winner := testLogID(99)
-	f.chain.rootLogId = winner
-	f.chain.emitRegistration(winner, winner)
-	f.api.pollRegistrations(t.Context())
-
-	resp, _ = f.authority(f.R.String())
-	if resp.State != stateConflicted || !resp.Final {
-		t.Fatalf("root after another root took its contract %+v; want conflicted, final", resp)
-	}
-}
-
-// hookChain runs hook once, during the next RootLogId call, after the value
-// is read: a read in flight while the chain moves on.
-type hookChain struct {
-	*mockChain
-	hook func()
-}
-
-func (h *hookChain) RootLogId(ctx context.Context) (logid.UUID, error) {
-	v, err := h.mockChain.RootLogId(ctx)
-	if f := h.hook; f != nil {
-		h.hook = nil
-		f()
-	}
-	return v, err
-}
-
-// A read of the losing root that saw the contract unrooted, and caches its
-// answer only after the winner's registration was processed, must not keep
-// the loser anchored until the recheck: the next read reads conflicted.
-func TestRegistrationWatcher_LosingRootReadInFlightIsNotKept(t *testing.T) {
-	f := newClaimFixture(t)
-	f.api.Registrations = NewRegistrationWatcher()
-	hc := &hookChain{mockChain: f.chain}
-	f.api.Pool = &mockPool{chain: hc}
-	f.remount()
-	f.authority(f.R.String()) // loads the forest, so the watcher follows its contract
-	f.api.pollRegistrations(t.Context())
-	f.api.Authorities.evict(f.R)
-
-	winner := testLogID(99)
-	hc.hook = func() {
-		f.chain.rootLogId = winner
-		f.chain.emitRegistration(winner, winner)
-		f.api.pollRegistrations(t.Context())
-	}
-	f.authority(f.R.String()) // in flight across the winner's registration
-
-	resp, _ := f.authority(f.R.String())
-	if resp.State != stateConflicted || !resp.Final {
-		t.Fatalf("losing root after the winner's registration %+v; want conflicted, final", resp)
-	}
-}
-
-// The LogRegistered watcher compares a claimed log with the chain as soon as
-// it is registered, without waiting for a read or the anchored re-check.
-func TestRegistrationWatcher_DetectsConflictAtRegistration(t *testing.T) {
-	f := newClaimFixture(t)
-	A := testLogID(2)
-	f.anchoredChild(A)
-	resp, _ := f.authority(A.String())
-	wantState(t, resp, stateAnchored, "before registration")
-
-	w := NewRegistrationWatcher()
-	f.api.Registrations = w
-	f.remount()
-	forest, _, err := f.api.resolveForestForLog(t.Context(), A, logid.UUID{})
-	if err != nil {
-		t.Fatalf("resolve forest: %v", err)
-	}
-	w.watch(forest)
-	f.api.pollRegistrations(t.Context()) // first poll: catches up to the head
-
-	alarms := ConflictsDetected()
-	other := testLogID(9)
-	f.registerOnChain(A, other, xyConcat(mustKey(t)))
-	f.chain.emitRegistration(A, other)
-	f.api.pollRegistrations(t.Context())
-
-	if ConflictsDetected() != alarms+1 {
-		t.Fatal("the watcher must raise the alarm at registration")
-	}
-	resp, _ = f.authority(A.String())
-	wantState(t, resp, stateConflicted, "after the watcher saw the registration")
 }
 
 // A final answer is cached for good only when nothing above it can still
@@ -469,27 +383,20 @@ func TestAuthority_FinalAnswerBlockedByPendingAncestorIsNotKeptForGood(t *testin
 	}
 }
 
-// Conflicted is detected once: a later LogRegistered event for the same log
-// does not raise the alarm again.
+// Conflicted is detected once: a later read, past the recheck, is answered
+// from the cache and does not raise the alarm again.
 func TestAuthority_ConflictAlarmsOnce(t *testing.T) {
 	f := newClaimFixture(t)
 	A := testLogID(2)
 	f.anchoredChild(A)
-	f.api.Registrations = NewRegistrationWatcher()
-	f.remount()
-	forest, _, err := f.api.resolveForestForLog(t.Context(), A, logid.UUID{})
-	if err != nil {
-		t.Fatalf("resolve forest: %v", err)
-	}
-	f.api.Registrations.watch(forest)
-	f.api.pollRegistrations(t.Context())
 
 	alarms := ConflictsDetected()
 	f.registerOnChain(A, testLogID(9), xyConcat(mustKey(t)))
 	resp, _ := f.authority(A.String())
 	wantState(t, resp, stateConflicted, "read after registration")
-	f.chain.emitRegistration(A, testLogID(9))
-	f.api.pollRegistrations(t.Context())
+	f.pastRecheck()
+	resp, _ = f.authority(A.String())
+	wantState(t, resp, stateConflicted, "read after the recheck")
 	if got := ConflictsDetected() - alarms; got != 1 {
 		t.Fatalf("conflict alarmed %d times, want once", got)
 	}
@@ -506,15 +413,6 @@ func TestAuthority_ChildIsNotFinalWhileItsOwnerCanStillConflict(t *testing.T) {
 	wantStatus(t, f.post(f.grant(C, A, aKey, cKey), intentCommit), http.StatusCreated, "commit C under A")
 	f.registerOnChain(C, A, xyConcat(cKey))
 
-	f.api.Registrations = NewRegistrationWatcher()
-	f.remount()
-	forest, _, err := f.api.resolveForestForLog(t.Context(), A, logid.UUID{})
-	if err != nil {
-		t.Fatalf("resolve forest: %v", err)
-	}
-	f.api.Registrations.watch(forest)
-	f.api.pollRegistrations(t.Context())
-
 	resp, _ := f.authority(A.String())
 	wantState(t, resp, stateAnchored, "A by its leaf")
 	resp, _ = f.authority(C.String())
@@ -523,10 +421,10 @@ func TestAuthority_ChildIsNotFinalWhileItsOwnerCanStillConflict(t *testing.T) {
 		t.Fatal("C is final while its owner A can still conflict")
 	}
 
-	// A's first checkpoint registers it under another owner.
+	// A's first checkpoint registers it under another owner, and the read
+	// after the recheck finds it.
 	f.registerOnChain(A, testLogID(9), xyConcat(aKey))
-	f.chain.emitRegistration(A, testLogID(9))
-	f.api.pollRegistrations(t.Context())
+	f.pastRecheck()
 
 	resp, _ = f.authority(C.String())
 	if string(resp.BlockedBy) != string(A[:]) {
@@ -583,28 +481,5 @@ func TestPostGrant_CommitUnderConflictedOwnerIsRefusedAsConflict(t *testing.T) {
 	wantStatus(t, rec, http.StatusConflict, "commit under a conflicted owner")
 	if !bytes.Contains(rec.Body.Bytes(), []byte("authority-conflict")) {
 		t.Fatalf("want authority-conflict, got %s", rec.Body.String())
-	}
-}
-
-// A registration between univocity loading the forest and the watcher's
-// first poll is not skipped.
-func TestRegistrationWatcher_SeesRegistrationsBeforeItsFirstPoll(t *testing.T) {
-	f := newClaimFixture(t)
-	A := testLogID(2)
-	f.anchoredChild(A)
-	f.api.Registrations = NewRegistrationWatcher()
-	f.remount()
-	forest, _, err := f.api.resolveForestForLog(t.Context(), A, logid.UUID{})
-	if err != nil {
-		t.Fatalf("resolve forest: %v", err)
-	}
-	f.api.Registrations.watch(forest)
-
-	alarms := ConflictsDetected()
-	f.registerOnChain(A, testLogID(9), xyConcat(mustKey(t)))
-	f.chain.emitRegistration(A, testLogID(9))
-	f.api.pollRegistrations(t.Context())
-	if ConflictsDetected() != alarms+1 {
-		t.Fatal("the first poll skipped a registration made after the forest was loaded")
 	}
 }
