@@ -15,6 +15,10 @@ import (
 	"github.com/fxamacker/cbor/v2"
 )
 
+// fixtureRecheck is the fixture's anchored recheck: the production default,
+// cmd/univocity's anchoredRecheck.
+const fixtureRecheck = time.Minute
+
 // claimFixture is a forest R whose contract is deployed, with univocity's
 // write API mounted and a controllable clock.
 type claimFixture struct {
@@ -48,7 +52,7 @@ func newClaimFixture(t *testing.T) *claimFixture {
 		Bootstrap:      NewBootstrapCache(),
 		ReservationTTL: 7 * 24 * time.Hour,
 		Now:            func() time.Time { return f.now },
-		Authorities:    NewAuthorityCache(100, 5*time.Minute),
+		Authorities:    NewAuthorityCache(100, fixtureRecheck),
 		Massifs:        f.logs.readers(),
 		Leaves:         publishproof.NewGrantLeafIndex(),
 	}

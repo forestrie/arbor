@@ -10,11 +10,12 @@ import (
 func TestAuthorityCache_EvictsTheOldestAnswer(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	c := NewAuthorityCache(2, 5*time.Minute)
-	A, B, C := testLogID(1), testLogID(2), testLogID(3)
+	A, B, C, X := testLogID(1), testLogID(2), testLogID(3), testLogID(4)
 	anchored := func(id [16]byte) Authority { return Authority{LogID: id, State: stateAnchored} }
 
 	c.put(anchored(A), now)
-	c.evict(A)
+	// A conflict drops every answer that is not final, A's among them.
+	c.put(Authority{LogID: X, State: stateConflicted, Final: true}, now)
 	c.put(anchored(B), now)
 	c.put(anchored(A), now)
 	c.put(anchored(C), now) // full: B is the oldest
